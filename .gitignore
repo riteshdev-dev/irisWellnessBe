@@ -18,6 +18,9 @@ npm-debug.log*
 
 # Uploaded files
 uploads/
+storage/private/
+public/uploads/*
+!public/uploads/.gitkeep
 
 # Course PDFs
 public/course/*
@@ -27,6 +30,10 @@ public/video/*
 
 # User generated certificates
 public/documents/*
+
+# Website CMS media
+public/website/**/*
+!public/website/**/.gitkeep
 
 # Preserve empty folders
 !public/course/.gitkeep

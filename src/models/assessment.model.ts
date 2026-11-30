@@ -1,3 +1,4 @@
+/** Historical assessment tables are retained. HTTP endpoints for exams are retired (410). Do not drop these tables. */
 import pool from "../config/database.js";
 import type { Page } from "./catalog.model.js";
 

@@ -10,12 +10,13 @@ import {
   adminResultsController,
   adminUserController,
   adminUsersController,
-  assessmentHistoryController,
   catalogController,
   categoriesController,
   certificateHistoryController,
   certificatePdfController,
   completeLessonController,
+  learnerAssessmentsRetiredController,
+  lessonProgressController,
   coursePlayerController,
   courseThumbnailController,
   createAssessmentController,
@@ -33,20 +34,18 @@ import {
   documentAccessController,
   enrollController,
   mediaController,
-  myAssessmentsController,
   myCertificatesController,
   myLearningController,
+  passportDownloadController,
+  passportUploadController,
   profileController,
   profilePhotoController,
-  readAttemptController,
   reassignAssessmentController,
   regenerateCertificateController,
   reorderLessonsController,
   reorderModulesController,
   reportExportController,
   reportsController,
-  startAttemptController,
-  submitAttemptController,
   updateAssessmentController,
   updateCategoryController,
   updateCourseController,
@@ -64,6 +63,8 @@ import {
 } from "../controllers/portal.controller.js";
 import { authenticate } from "../middleware/authenticate.js";
 import { authorize } from "../middleware/authorize.js";
+import { rateLimit } from "../middleware/rateLimit.js";
+import { requireCompleteProfile } from "../middleware/requireCompleteProfile.js";
 
 const portalRouter = Router();
 
@@ -81,21 +82,30 @@ portalRouter.get(
 
 const learner = Router();
 learner.use(authenticate, authorize("USER"));
-learner.get("/dashboard", userDashboardController);
 learner.patch("/profile", profileController);
 learner.post("/profile/photo", upload.single("photo"), uploadError, profilePhotoController);
+learner.post(
+  "/profile/passport",
+  rateLimit("passport-upload", 8, 15 * 60 * 1000),
+  upload.single("passport"),
+  uploadError,
+  passportUploadController,
+);
+learner.get("/profile/passport", passportDownloadController);
 learner.get("/catalog", catalogController);
-learner.post("/enrollments", enrollController);
-learner.get("/learning", myLearningController);
-learner.get("/learning/:courseId", coursePlayerController);
-learner.post("/lessons/:lessonId/complete", completeLessonController);
-learner.get("/assessments", myAssessmentsController);
-learner.get("/assessments/:assessmentId/results", assessmentHistoryController);
-learner.post("/assessments/:assessmentId/start", startAttemptController);
-learner.get("/attempts/:attemptId", readAttemptController);
-learner.post("/attempts/:attemptId/submit", submitAttemptController);
-learner.get("/certificates", myCertificatesController);
-learner.get("/certificates/:certificateId/pdf", certificatePdfController);
+learner.get("/dashboard", requireCompleteProfile, userDashboardController);
+learner.post("/enrollments", requireCompleteProfile, enrollController);
+learner.get("/learning", requireCompleteProfile, myLearningController);
+learner.get("/learning/:courseId", requireCompleteProfile, coursePlayerController);
+learner.post("/lessons/:lessonId/complete", requireCompleteProfile, completeLessonController);
+learner.post("/lessons/:lessonId/progress", requireCompleteProfile, lessonProgressController);
+learner.get("/assessments", learnerAssessmentsRetiredController);
+learner.get("/assessments/:assessmentId/results", learnerAssessmentsRetiredController);
+learner.post("/assessments/:assessmentId/start", learnerAssessmentsRetiredController);
+learner.get("/attempts/:attemptId", learnerAssessmentsRetiredController);
+learner.post("/attempts/:attemptId/submit", learnerAssessmentsRetiredController);
+learner.get("/certificates", requireCompleteProfile, myCertificatesController);
+learner.get("/certificates/:certificateId/pdf", requireCompleteProfile, certificatePdfController);
 
 const admin = Router();
 
@@ -137,6 +147,7 @@ admin.delete("/questions/:questionId", deleteQuestionController);
 admin.get("/results", adminResultsController);
 admin.get("/users", adminUsersController);
 admin.get("/users/:userId", adminUserController);
+admin.get("/users/:userId/passport", passportDownloadController);
 admin.get("/users/:userId/courses", userCoursesController);
 admin.patch("/users/:userId/courses", updateUserCoursesController);
 admin.patch("/users/:userId/status", userStatusController);

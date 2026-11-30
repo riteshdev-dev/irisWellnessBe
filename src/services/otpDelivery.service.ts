@@ -3,6 +3,7 @@ import path from "node:path";
 import nodemailer from "nodemailer";
 import { env, type OtpProvider } from "../config/env.js";
 import { AppError } from "../utils/AppError.js";
+import { logger } from "../utils/logger.js";
 import { maskEmail, maskPhone } from "../utils/mask.js";
 
 export interface OtpRecipient {
@@ -12,7 +13,7 @@ export interface OtpRecipient {
 }
 
 function messageBody(code: string, minutes: number): string {
-  return `Your Iris Wellness verification code is ${code}. It expires in ${minutes} minutes. Do not share this code.`;
+  return `Your IRISH Wellness verification code is ${code}. It expires in ${minutes} minutes. Do not share this code.`;
 }
 
 function assertEmailConfig(): void {
@@ -42,7 +43,7 @@ async function sendEmail(recipient: OtpRecipient, code: string): Promise<void> {
   await transport.sendMail({
     from: smtp.from,
     to: recipient.email,
-    subject: "Your Iris Wellness verification code",
+    subject: "Your IRISH Wellness verification code",
     text: `Hello ${recipient.name},\n\n${messageBody(code, otpExpiresMinutes)}\n`,
   });
 }
@@ -86,8 +87,9 @@ function deliverConsole(recipient: OtpRecipient, code: string): void {
   }
 
   const phone = recipient.phone ? maskPhone(recipient.phone) : "none";
-  console.log(`[OTP:dev-only] destination email=${maskEmail(recipient.email)} phone=${phone}`);
-  console.log(`[OTP:dev-only] code=${code}`);
+  const line = `[OTP:dev-only] code=${code} email=${maskEmail(recipient.email)} phone=${phone}`;
+  logger.info(line);
+  console.log(`\n========== ${line} ==========\n`);
   appendFileSync(
     path.resolve(".otp-dev.log"),
     `${new Date().toISOString()} ${recipient.email} ${code}\n`,

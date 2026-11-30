@@ -1,8 +1,11 @@
 import type { NextFunction, Request, Response } from "express";
 import { AppError } from "../utils/AppError.js";
+import { logger } from "../utils/logger.js";
+import { isUniqueViolation } from "../utils/pgError.js";
 
 export function errorHandler(error: unknown, _req: Request, res: Response, _next: NextFunction): void {
   if (error instanceof AppError) {
+    logger.warn(`${error.statusCode} ${error.message}`);
     res.status(error.statusCode).json({
       success: false,
       message: error.message,
@@ -19,7 +22,15 @@ export function errorHandler(error: unknown, _req: Request, res: Response, _next
     return;
   }
 
-  console.error("Unhandled error:", error);
+  if (isUniqueViolation(error)) {
+    res.status(409).json({
+      success: false,
+      message: "A record with this unique value already exists.",
+    });
+    return;
+  }
+
+  logger.error("Unhandled error:", error);
   res.status(500).json({
     success: false,
     message: "Something went wrong. Please try again.",

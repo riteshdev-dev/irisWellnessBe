@@ -14,6 +14,8 @@ import {
   findUserByEmail,
   findUserById,
   findUserByPhone,
+  refreshProfileCompletion,
+  saveUserPassportNumber,
   updateUserPassword,
   updateUserProfile,
 } from "../models/user.model.js";
@@ -22,7 +24,10 @@ import { AppError } from "../utils/AppError.js";
 import { maskEmail } from "../utils/mask.js";
 import { assertRole, toPublicUser } from "../utils/userMapper.js";
 import type { ProfileInput, ResetPasswordInput, SignupInput } from "../utils/validators.js";
+import { encryptPassportNumber } from "../utils/passportCrypto.js";
+import { logger } from "../utils/logger.js";
 import { deliverOtp } from "./otpDelivery.service.js";
+import { ensureEnrollment } from "./portal.service.js";
 import { signAccessToken, signChallengeToken, verifyChallengeToken } from "./token.service.js";
 
 const sendHistory = new Map<string, number[]>();
@@ -34,7 +39,9 @@ function recentSends(key: string): number[] {
 }
 
 function assertSendAllowance(key: string): void {
-  if (recentSends(key).length >= 5) {
+  const isProd = env().isProduction;
+  const maxAllowed = isProd ? 5 : 50;
+  if (recentSends(key).length >= maxAllowed) {
     throw new AppError(429, "Too many verification codes were requested. Please try again later.", {
       retryAfterSeconds: 60,
     });
@@ -47,16 +54,25 @@ function recordSend(key: string): void {
   sendHistory.set(key, recent);
 }
 
-async function assertCooldown(createdAt: Date | undefined): Promise<void> {
+async function assertCooldown(createdAt: Date | string | undefined): Promise<void> {
   if (!createdAt) {
     return;
   }
 
-  const elapsedMs = Date.now() - createdAt.getTime();
+  const createdTime = createdAt instanceof Date ? createdAt.getTime() : new Date(createdAt).getTime();
+  if (Number.isNaN(createdTime)) {
+    return;
+  }
+
+  const elapsedMs = Date.now() - createdTime;
   const cooldownMs = env().otpResendCooldownSeconds * 1000;
-  if (elapsedMs < cooldownMs) {
+  // Grace period of 1500ms to prevent frontend-backend clock drift/race conditions
+  const effectiveCooldown = Math.max(0, cooldownMs - 1500);
+
+  if (elapsedMs < effectiveCooldown) {
+    const remainingSeconds = Math.max(1, Math.ceil((cooldownMs - elapsedMs) / 1000));
     throw new AppError(429, "Please wait before requesting another verification code.", {
-      retryAfterSeconds: Math.max(1, Math.ceil((cooldownMs - elapsedMs) / 1000)),
+      retryAfterSeconds: remainingSeconds,
     });
   }
 }
@@ -140,6 +156,7 @@ export async function issueLoginOtp(user: UserRow): Promise<OtpChallenge> {
       code,
     );
     recordSend(`login:${user.id}`);
+    logger.info(`Login OTP issued for ${maskEmail(user.email)}`);
   } catch (error) {
     await deleteOtp(otp.id);
     throw error;
@@ -303,10 +320,40 @@ export async function updateProfile(userId: string, input: ProfileInput): Promis
     throw new AppError(409, "An account with this mobile number already exists.");
   }
 
+  const required = existing.role !== "ADMIN" && (existing.profile_completion_required || env().enforceProfileCompletionForExistingUsers);
+  if (required && !existing.passport_number_ciphertext && !input.passportNumber) {
+    throw new AppError(400, "Enter your passport number and upload your passport photo to complete your profile.", {
+      fields: { passportNumber: "Passport number is required." },
+    });
+  }
+  if (required && !existing.passport_storage_path) {
+    throw new AppError(400, "Upload your passport photo before continuing.", {
+      fields: { passportDocument: "Passport photo is required." },
+    });
+  }
+
   const updated = await updateUserProfile(userId, input);
   if (!updated) {
     throw new AppError(500, "Profile could not be updated.");
   }
 
-  return toPublicUser(updated);
+  let current = updated;
+  if (input.passportNumber) {
+    const withPassport = await saveUserPassportNumber(
+      userId,
+      encryptPassportNumber(input.passportNumber),
+      input.passportNumber.slice(-4),
+    );
+    if (withPassport) current = withPassport;
+  }
+
+  if (input.courseIds) {
+    const uniqueIds = [...new Set(input.courseIds)];
+    for (const courseId of uniqueIds) {
+      await ensureEnrollment(userId, courseId);
+    }
+  }
+
+  const completed = (await refreshProfileCompletion(userId)) ?? current;
+  return toPublicUser(completed);
 }

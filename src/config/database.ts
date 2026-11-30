@@ -1,5 +1,8 @@
 import "dotenv/config";
 import { Pool } from "pg";
+import { logger } from "../utils/logger.js";
+
+let loggedPoolConnect = false;
 
 const pool = new Pool({
   host: process.env.DB_HOST,
@@ -10,7 +13,11 @@ const pool = new Pool({
 });
 
 pool.on("connect", () => {
-  console.log("PostgreSQL connected successfully!");
+  if (loggedPoolConnect) {
+    return;
+  }
+  loggedPoolConnect = true;
+  logger.info("PostgreSQL connected successfully");
 });
 
 pool.on("error", (error) => {
@@ -29,7 +36,7 @@ export async function initAuthDatabase(): Promise<void> {
       CREATE INDEX IF NOT EXISTS otp_verifications_user_purpose_idx
         ON otp_verifications (user_id, purpose, created_at DESC);
     `);
-    console.log("Auth database schema initialized successfully.");
+    logger.info("Auth database schema initialized successfully");
   } catch (error) {
     console.error("Auth database initialization error:", error);
   }

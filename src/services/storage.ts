@@ -9,6 +9,12 @@ export const coursePdfDir: string = path.join(publicDir, "course");
 export const videoDir: string = path.join(publicDir, "video");
 export const documentsDir: string = path.join(publicDir, "documents");
 export const uploadsDir: string = path.resolve("uploads");
+export const websiteDir: string = path.join(publicDir, "website");
+export const privatePassportsDir: string = path.resolve("storage", "private", "passports");
+export const publicUploadsDir: string = path.join(publicDir, "uploads");
+const identityPngMaxBytes = Number(process.env.PASSPORT_MAX_BYTES) || 5 * 1024 * 1024;
+
+const websiteFolders = ["banners", "services", "programs", "events", "blogs", "gallery", "testimonials", "branding"] as const;
 
 export function courseToCertificateSlug(courseTitle: string): string {
   const normalized = (courseTitle || "").normalize("NFKD").toLowerCase();
@@ -75,6 +81,37 @@ export function validateFileContent(kind: StoredKind, buffer: Buffer): void {
     if (!isPng && !isJpg && !isWebp) {
       throw new AppError(400, "Invalid file content. Only valid PNG, JPEG, and WebP images are supported.");
     }
+  }
+}
+
+function isPngBuffer(buffer: Buffer): boolean {
+  return Boolean(buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47);
+}
+
+function safeNumericUserId(userId: string): string {
+  const safeUserId = String(userId).replace(/[^0-9]/g, "");
+  if (!safeUserId) {
+    throw new AppError(400, "Invalid user.");
+  }
+  return safeUserId;
+}
+
+export function assertPngUpload(
+  file: { buffer: Buffer; mimetype: string; size: number; originalname?: string },
+  label: string,
+): void {
+  if (file.size > identityPngMaxBytes) {
+    throw new AppError(400, `${label} must be 5 MB or smaller.`);
+  }
+  const origExt = path.extname(file.originalname || "").toLowerCase();
+  if (origExt && origExt !== ".png") {
+    throw new AppError(400, `${label} must be a PNG file.`);
+  }
+  if (file.mimetype && file.mimetype !== "image/png" && file.mimetype !== "application/octet-stream") {
+    throw new AppError(400, `${label} must be a PNG file.`);
+  }
+  if (!isPngBuffer(file.buffer)) {
+    throw new AppError(400, `${label} must be a valid PNG image.`);
   }
 }
 
@@ -181,6 +218,63 @@ export async function saveUpload(
   return filename;
 }
 
+export async function saveProfilePhotoPng(
+  userId: string,
+  file: { buffer: Buffer; mimetype: string; size: number; originalname?: string },
+): Promise<string> {
+  assertPngUpload(file, "Profile photo");
+  const id = safeNumericUserId(userId);
+  const destDir = path.join(publicUploadsDir, id);
+  await mkdir(destDir, { recursive: true });
+  const fullPath = path.join(destDir, "profile-photo.png");
+  if (!fullPath.startsWith(destDir)) {
+    throw new AppError(400, "Invalid file path.");
+  }
+  await writeFile(fullPath, file.buffer);
+  return `uploads/${id}/profile-photo.png`;
+}
+
+export async function ensureWebsiteFolders(): Promise<void> {
+  for (const folder of websiteFolders) {
+    await mkdir(path.join(websiteDir, folder), { recursive: true });
+  }
+}
+
+export async function saveWebsiteImage(
+  folder: string,
+  file: { buffer: Buffer; mimetype: string; size: number; originalname?: string },
+): Promise<string> {
+  if (!websiteFolders.includes(folder as (typeof websiteFolders)[number])) {
+    throw new AppError(400, "Invalid website media folder.");
+  }
+  const allowed = kinds.image;
+  const extension = allowed.extensions[file.mimetype as keyof typeof allowed.extensions];
+  if (!extension) {
+    throw new AppError(400, `This file type is not allowed. Allowed extensions: ${allowed.allowedExtensions.join(", ")}`);
+  }
+  if (file.originalname) {
+    const origExt = path.extname(file.originalname).toLowerCase();
+    if (origExt && !(allowed.allowedExtensions as readonly string[]).includes(origExt)) {
+      throw new AppError(400, `Invalid file extension. Expected: ${allowed.allowedExtensions.join(", ")}`);
+    }
+  }
+  if (file.size > allowed.maxBytes) {
+    throw new AppError(400, `The file is too large. Maximum size is ${allowed.maxMb}MB.`);
+  }
+  validateFileContent("image", file.buffer);
+
+  const destDir = path.join(websiteDir, folder);
+  await mkdir(destDir, { recursive: true });
+  const baseName = sanitizeBaseFilename(file.originalname, "website-image");
+  const uniqueName = `${baseName}-${randomBytes(8).toString("hex")}.${extension}`;
+  const fullPath = path.join(destDir, uniqueName);
+  if (!fullPath.startsWith(destDir)) {
+    throw new AppError(400, "Invalid file path.");
+  }
+  await writeFile(fullPath, file.buffer);
+  return `/website/${folder}/${uniqueName}`;
+}
+
 export function resolveStoredFile(inputPath: string): string {
   if (!inputPath || typeof inputPath !== "string") {
     throw new AppError(404, "File not found.");
@@ -198,7 +292,16 @@ export function resolveStoredFile(inputPath: string): string {
     throw new AppError(400, "Invalid file path.");
   }
 
-  const clean = normalized.replace(/^\/+/, "");
+  const clean = normalized.replace(/^\/+/, "").split("?")[0].split("#")[0];
+
+  if (clean.startsWith("uploads/")) {
+    const relative = clean.slice("uploads/".length);
+    const target = path.resolve(publicUploadsDir, relative);
+    if (!target.startsWith(publicUploadsDir)) {
+      throw new AppError(403, "Access denied.");
+    }
+    return target;
+  }
 
   if (clean.startsWith("course/")) {
     const relative = clean.slice("course/".length);
@@ -213,6 +316,15 @@ export function resolveStoredFile(inputPath: string): string {
     const relative = clean.slice("video/".length);
     const target = path.resolve(videoDir, relative);
     if (!target.startsWith(videoDir)) {
+      throw new AppError(403, "Access denied.");
+    }
+    return target;
+  }
+
+  if (clean.startsWith("website/")) {
+    const relative = clean.slice("website/".length);
+    const target = path.resolve(websiteDir, relative);
+    if (!target.startsWith(websiteDir)) {
       throw new AppError(403, "Access denied.");
     }
     return target;
@@ -254,6 +366,57 @@ export function resolveStoredFile(inputPath: string): string {
   return targetUploads;
 }
 
+export async function savePassportDocument(
+  userId: string,
+  file: { buffer: Buffer; mimetype: string; size: number; originalname?: string },
+): Promise<{ relativePath: string; mimeType: string; size: number; originalFilename: string }> {
+  assertPngUpload(file, "Passport photo");
+  const safeUserId = safeNumericUserId(userId);
+  const destDir = path.join(privatePassportsDir, safeUserId);
+  await mkdir(destDir, { recursive: true });
+  const filename = "passport-photo.png";
+  const fullPath = path.join(destDir, filename);
+  if (!fullPath.startsWith(destDir)) {
+    throw new AppError(400, "Invalid file path.");
+  }
+  await writeFile(fullPath, file.buffer);
+  return {
+    relativePath: `${safeUserId}/${filename}`,
+    mimeType: "image/png",
+    size: file.size,
+    originalFilename: "passport-photo.png",
+  };
+}
+
+export function resolvePassportPath(relativePath: string): string {
+  if (!relativePath || relativePath.includes("..") || relativePath.includes("\0")) {
+    throw new AppError(400, "Invalid file path.");
+  }
+  const target = path.resolve(privatePassportsDir, relativePath);
+  if (!target.startsWith(privatePassportsDir)) {
+    throw new AppError(403, "Access denied.");
+  }
+  return target;
+}
+
+export async function readPassportFile(relativePath: string): Promise<Buffer> {
+  try {
+    return await readFile(resolvePassportPath(relativePath));
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new AppError(404, "Passport document not found.");
+  }
+}
+
+export async function deletePassportFile(relativePath: string | null | undefined): Promise<void> {
+  if (!relativePath) return;
+  try {
+    await rm(resolvePassportPath(relativePath), { force: true });
+  } catch {
+    // ignore missing files
+  }
+}
+
 export async function readStoredFile(filename: string): Promise<Buffer> {
   try {
     const filePath = resolveStoredFile(filename);
@@ -280,7 +443,7 @@ export async function deleteStoredFile(filename: string | null | undefined): Pro
 }
 
 export function mediaType(filename: string): string {
-  const lower = filename.toLowerCase();
+  const lower = filename.split("?")[0].split("#")[0].toLowerCase();
   if (lower.endsWith(".png")) return "image/png";
   if (lower.endsWith(".webp")) return "image/webp";
   if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";

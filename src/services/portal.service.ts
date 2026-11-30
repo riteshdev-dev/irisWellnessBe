@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import PDFDocument from "pdfkit";
 import QRCode from "qrcode";
+import pool from "../config/database.js";
 import { env } from "../config/env.js";
 import * as assessments from "../models/assessment.model.js";
 import * as catalog from "../models/catalog.model.js";
@@ -10,6 +11,9 @@ import * as learning from "../models/learning.model.js";
 import * as records from "../models/records.model.js";
 import { courseToCertificateSlug, documentsDir } from "./storage.js";
 import { AppError } from "../utils/AppError.js";
+import { isUniqueViolation } from "../utils/pgError.js";
+import { formatCertificateTitle } from "../utils/formatTitle.js";
+import { mergeRanges, normalizeRange, watchedCoverage, type WatchRange } from "../utils/videoProgress.js";
 
 function sameIdSet(left: string[], right: string[]): boolean {
   if (left.length !== right.length) return false;
@@ -46,30 +50,185 @@ export async function enroll(userId: string, courseId: string) {
   return learning.findEnrollment(userId, courseId);
 }
 
+export async function ensureEnrollment(userId: string, courseId: string) {
+  const course = await catalog.findCourse(courseId);
+  if (!course || course.status !== "published") {
+    return null;
+  }
+  const existing = await learning.findEnrollment(userId, courseId);
+  if (existing) {
+    return existing;
+  }
+  await learning.insertEnrollment(userId, courseId);
+  return learning.findEnrollment(userId, courseId);
+}
+
+async function certificatePayload(enrollment: { id: string; user_id?: string; course_id?: string; status: string; progress_percent: number }) {
+  const existing = enrollment.user_id && enrollment.course_id
+    ? await records.findCertificateByUserAndCourse(enrollment.user_id, enrollment.course_id)
+    : await records.findCertificateByEnrollment(enrollment.id);
+  if (existing) {
+    return { id: existing.id, certificate_code: existing.certificate_code, status: "issued" as const };
+  }
+  if (enrollment.status === "completed" && Number(enrollment.progress_percent) === 100) {
+    return { id: null, certificate_code: null, status: "pending" as const };
+  }
+  return { id: null, certificate_code: null, status: "none" as const };
+}
+
+export async function issueCertificateIfEligible(userId: string, enrollmentId: string) {
+  const client = await pool.connect();
+  let cert: { id: string; certificate_code: string } | null = null;
+  try {
+    await client.query("BEGIN");
+    const enrollment = await client.query(
+      `SELECT e.id::text AS id, e.user_id::text AS user_id, e.course_id::text AS course_id,
+              e.status, e.progress_percent
+       FROM enrollments e
+       WHERE e.id = $1
+       FOR UPDATE`,
+      [enrollmentId],
+    );
+    const row = enrollment.rows[0];
+    if (!row || row.user_id !== userId) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    if (row.status !== "completed" || Number(row.progress_percent) !== 100) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    const required = await client.query(
+      `SELECT COUNT(*)::int AS total
+       FROM lessons l
+       JOIN course_modules m ON m.id = l.module_id
+       WHERE m.course_id = $1 AND l.is_required`,
+      [row.course_id],
+    );
+    if ((required.rows[0]?.total as number) === 0) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    const existing = await client.query(
+      `SELECT id::text AS id, certificate_code
+       FROM certificates
+       WHERE user_id = $1 AND course_id = $2
+       ORDER BY issued_at ASC
+       LIMIT 1
+       FOR UPDATE`,
+      [userId, row.course_id],
+    );
+    if (existing.rows[0]) {
+      await client.query("COMMIT");
+      try {
+        await ensureCertificatePdfSaved(existing.rows[0].id);
+      } catch (err) {
+        console.error("Failed to save certificate PDF:", err);
+      }
+      return existing.rows[0];
+    }
+    const inserted = await client.query(
+      `INSERT INTO certificates (enrollment_id, user_id, course_id, certificate_code)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (enrollment_id) DO NOTHING
+       RETURNING id::text AS id, certificate_code`,
+      [row.id, userId, row.course_id, records.newCertificateCode()],
+    );
+    cert = inserted.rows[0] ?? null;
+    if (!cert) {
+      const fallback = await client.query(
+        `SELECT id::text AS id, certificate_code
+         FROM certificates
+         WHERE enrollment_id = $1 OR (user_id = $2 AND course_id = $3)
+         ORDER BY issued_at ASC
+         LIMIT 1`,
+        [row.id, userId, row.course_id],
+      );
+      cert = fallback.rows[0] ?? null;
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (isUniqueViolation(error)) {
+      const enrollmentCourse = await pool.query(
+        `SELECT course_id::text AS course_id FROM enrollments WHERE id = $1`,
+        [enrollmentId],
+      );
+      const courseId = enrollmentCourse.rows[0]?.course_id as string | undefined;
+      if (courseId) {
+        const raced = await records.findCertificateByUserAndCourse(userId, courseId);
+        if (raced) return raced;
+      }
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (cert?.id) {
+    try {
+      await ensureCertificatePdfSaved(cert.id);
+    } catch (err) {
+      console.error("Failed to save certificate PDF:", err);
+    }
+  }
+  return cert;
+}
+
+async function refreshLearnerCourse(userId: string, courseId: string) {
+  await catalog.recalculateCourseProgress(courseId);
+  const enrollment = await learning.findEnrollment(userId, courseId);
+  if (enrollment?.status === "completed" && Number(enrollment.progress_percent) === 100) {
+    try {
+      await issueCertificateIfEligible(userId, enrollment.id);
+    } catch (error) {
+      console.error("Certificate issuance failed:", error);
+    }
+  }
+  return courseForLearner(userId, courseId);
+}
+
 export async function courseForLearner(userId: string, courseId: string) {
   const course = await catalog.findCourse(courseId);
   const enrollment = await learning.findEnrollment(userId, courseId);
   if (!course || !enrollment) {
     throw new AppError(404, "Enrolled course not found.");
   }
+  if (enrollment.status === "completed" && Number(enrollment.progress_percent) === 100) {
+    const existing =
+      (await records.findCertificateByUserAndCourse(userId, courseId)) ??
+      (await records.findCertificateByEnrollment(enrollment.id));
+    if (!existing) {
+      try {
+        await issueCertificateIfEligible(userId, enrollment.id);
+      } catch (error) {
+        console.error("Certificate retry failed:", error);
+      }
+    }
+  }
+  const latest = (await learning.findEnrollment(userId, courseId)) ?? enrollment;
   const structure = await catalog.listModules(courseId);
-  const completed = new Set(await learning.completedLessonIds(enrollment.id));
-  const assessment = await assessments.findAssessmentByCourse(courseId);
-  const passed = assessment ? await assessments.hasPassed(userId, assessment.id) : false;
+  const progressRows = await learning.listLessonProgress(latest.id);
+  const progressByLesson = new Map(progressRows.map((row) => [row.lesson_id, row]));
+  const requiredLessons = structure.lessons.filter((lesson) => lesson.is_required);
+  const completedRequired = requiredLessons.filter((lesson) => progressByLesson.get(lesson.id)?.completed_at).length;
   return {
     course,
-    enrollment,
+    enrollment: latest,
     modules: structure.modules,
-    lessons: structure.lessons.map((lesson) => ({ ...lesson, completed: completed.has(lesson.id) })),
-    assessment: assessment
-      ? {
-          id: assessment.id,
-          title: assessment.title,
-          isActive: assessment.is_active,
-          unlocked: enrollment.status === "completed" && assessment.is_active,
-          passed,
-        }
-      : null,
+    lessons: structure.lessons.map((lesson) => {
+      const progress = progressByLesson.get(lesson.id);
+      return {
+        ...lesson,
+        completed: Boolean(progress?.completed_at),
+        last_position_seconds: Number(progress?.last_position_seconds ?? 0),
+        watched_seconds: Number(progress?.watched_seconds ?? 0),
+      };
+    }),
+    requiredLessonCount: requiredLessons.length,
+    completedLessonCount: completedRequired,
+    requiredVideoCount: requiredLessons.length,
+    completedVideoCount: completedRequired,
+    certificate: await certificatePayload({ ...latest, user_id: userId, course_id: courseId }),
   };
 }
 
@@ -83,8 +242,65 @@ export async function completeLesson(userId: string, lessonId: string) {
     throw new AppError(403, "You are not enrolled in this course.");
   }
   await learning.markLessonComplete(enrollment.id, lessonId);
-  await catalog.recalculateCourseProgress(lesson.course_id);
-  return courseForLearner(userId, lesson.course_id);
+  return refreshLearnerCourse(userId, lesson.course_id);
+}
+
+export async function reportLessonProgress(
+  userId: string,
+  lessonId: string,
+  input: { currentTime?: unknown; duration?: unknown; ranges?: unknown },
+) {
+  const lesson = await catalog.findLesson(lessonId);
+  if (!lesson) {
+    throw new AppError(404, "Lesson not found.");
+  }
+  if (lesson.kind !== "video") {
+    throw new AppError(400, "Progress tracking applies to video lessons.");
+  }
+  const enrollment = await learning.findEnrollment(userId, lesson.course_id);
+  if (!enrollment) {
+    throw new AppError(403, "You are not enrolled in this course.");
+  }
+
+  const duration = Number(input.duration);
+  const currentTime = Number(input.currentTime);
+  if (!Number.isFinite(duration) || duration < 1) {
+    throw new AppError(400, "This video does not have a valid duration yet.");
+  }
+  const incoming = Array.isArray(input.ranges) ? input.ranges : [];
+  const accepted: WatchRange[] = [];
+  for (const item of incoming) {
+    if (!item || typeof item !== "object") continue;
+    const range = normalizeRange(
+      { start: Number((item as WatchRange).start), end: Number((item as WatchRange).end) },
+      duration,
+    );
+    if (range) accepted.push(range);
+  }
+
+  const existing = (await learning.listLessonProgress(enrollment.id)).find((row) => row.lesson_id === lessonId);
+  const previousRanges = Array.isArray(existing?.watched_ranges) ? (existing.watched_ranges as WatchRange[]) : [];
+  const merged = mergeRanges([
+    ...previousRanges.filter((range) => range && Number.isFinite(range.start) && Number.isFinite(range.end)),
+    ...accepted,
+  ]);
+  const coverage = watchedCoverage(merged, duration);
+  const alreadyComplete = Boolean(existing?.completed_at);
+  const reachedEnd = Number.isFinite(currentTime) && duration > 0 && currentTime >= Math.max(0, duration - 1);
+  const complete = alreadyComplete || reachedEnd;
+  const lastPosition = Number.isFinite(currentTime) ? Math.max(0, Math.min(duration, currentTime)) : Number(existing?.last_position_seconds ?? 0);
+
+  await learning.saveVideoProgress({
+    enrollmentId: enrollment.id,
+    lessonId,
+    lastPositionSeconds: lastPosition,
+    durationSeconds: duration,
+    watchedSeconds: coverage.seconds,
+    watchedRanges: merged,
+    completed: complete,
+  });
+
+  return refreshLearnerCourse(userId, lesson.course_id);
 }
 
 export async function learnerAssessments(userId: string) {
@@ -214,21 +430,6 @@ export async function submitAttempt(
   if (!saved) {
     throw new AppError(409, "This attempt has already been submitted.");
   }
-  if (passed) {
-    const cert = await records.insertCertificate({
-      enrollmentId: attempt.enrollment_id,
-      userId,
-      courseId: attempt.course_id,
-      code: records.newCertificateCode(),
-    });
-    if (cert?.id) {
-      try {
-        await ensureCertificatePdfSaved(cert.id);
-      } catch (err) {
-        console.error("Failed to pre-save certificate PDF:", err);
-      }
-    }
-  }
   const finished = await assessments.findAttempt(attemptId);
   return {
     score,
@@ -255,6 +456,9 @@ export async function certificatePdf(certificate: {
   const verifyUrl = `${env().clientOrigin}/certificates/verify/${certificate.certificate_code}`;
   const qr = await QRCode.toBuffer(verifyUrl, { width: 180, margin: 1 });
 
+  const therapistName = formatCertificateTitle(certificate.therapist_name);
+  const courseTitle = formatCertificateTitle(certificate.course_title);
+
   return await new Promise((resolve, reject) => {
     const document = new PDFDocument({ size: "A4", margin: 56 });
     const chunks: Buffer[] = [];
@@ -264,27 +468,46 @@ export async function certificatePdf(certificate: {
 
     document.rect(28, 28, 539, 786).lineWidth(1.5).strokeColor("#1e463c").stroke();
     document.rect(38, 38, 519, 766).lineWidth(0.4).strokeColor("#9c7b52").stroke();
-    document.fillColor("#1e463c").font("Times-Bold").fontSize(28).text("Iris Wellness", 56, 92, {
+    document.fillColor("#1e463c").font("Times-Bold").fontSize(28).text("IRISH Wellness", 56, 92, {
       align: "center",
     });
     document.fillColor("#9c7b52").font("Times-Roman").fontSize(13).text("Certificate of Completion", {
       align: "center",
     });
-    document.moveDown(2);
-    document.fillColor("#1b2421").font("Times-Roman").fontSize(14).text("This certifies that", { align: "center" });
+    document.moveDown(1.8);
+    document.fillColor("#1b2421").font("Times-Roman").fontSize(14).text("This Certifies That", { align: "center" });
     document.moveDown(0.6);
-    document.font("Times-Bold").fontSize(26).text(certificate.therapist_name, { align: "center" });
+    document.font("Times-Bold").fontSize(26).text(therapistName, { align: "center" });
     document.moveDown(0.7);
-    document.font("Times-Roman").fontSize(14).text("has successfully completed", { align: "center" });
+    document.font("Times-Roman").fontSize(14).text("Has Successfully Completed The Training Course", { align: "center" });
     document.moveDown(0.5);
-    document.font("Times-Bold").fontSize(20).text(certificate.course_title, { align: "center" });
-    document.moveDown(1.4);
-    document.font("Times-Roman").fontSize(12).text(`Issued on ${issued}`, { align: "center" });
-    document.text(`Certificate ID ${certificate.certificate_code}`, { align: "center" });
-    document.image(qr, 228, 470, { width: 140 });
-    document.fontSize(11).text("Scan to verify this certificate", 56, 624, { align: "center" });
-    document.moveTo(120, 690).lineTo(250, 690).strokeColor("#1e463c").stroke();
-    document.fontSize(11).text("Authorized signature", 120, 698, { width: 130, align: "center" });
+    document.font("Times-Bold").fontSize(20).text(courseTitle, { align: "center" });
+
+    // QR code placed directly below the course title with a small, consistent 18px gap
+    const qrSize = 115;
+    const qrGap = 18;
+    const qrY = Math.round(document.y + qrGap);
+    const qrX = Math.round((595.28 - qrSize) / 2);
+    document.image(qr, qrX, qrY, { width: qrSize, height: qrSize });
+
+    const captionY = qrY + qrSize + 7;
+    document.fillColor("#64766d").font("Times-Roman").fontSize(10.5).text("Scan To Verify This Certificate", 56, captionY, { align: "center" });
+
+    // Certificate Issuer / Authorized Signatory (balanced vertical position)
+    const sigLineWidth = 160;
+    const sigLineX = Math.round((595.28 - sigLineWidth) / 2);
+    const sigY = 605;
+
+    document.moveTo(sigLineX, sigY).lineTo(sigLineX + sigLineWidth, sigY).lineWidth(1).strokeColor("#1e463c").stroke();
+    document.fillColor("#1e463c").font("Times-Bold").fontSize(11).text("Dr. Vishnukant Sharma", 56, sigY + 8, { align: "center" });
+    document.fillColor("#1b2421").font("Times-Roman").fontSize(10).text("Authorized Signatory", 56, sigY + 22, { align: "center" });
+    document.fillColor("#556b63").font("Times-Roman").fontSize(10).text("IRISH Wellness", 56, sigY + 35, { align: "center" });
+
+    // Certificate Footer (matching preview design: ID on left, Issued Date on right)
+    document.moveTo(56, 750).lineTo(539, 750).lineWidth(0.5).strokeColor("#dfd4bc").stroke();
+    document.fillColor("#69786f").font("Times-Roman").fontSize(10);
+    document.text(`ID: ${certificate.certificate_code}`, 56, 758, { align: "left", lineBreak: false });
+    document.text(`Issued: ${issued}`, 56, 758, { width: 483, align: "right" });
     document.end();
   });
 }

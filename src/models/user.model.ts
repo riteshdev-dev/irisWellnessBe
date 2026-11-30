@@ -21,6 +21,16 @@ const USER_COLUMNS = `
   is_active,
   role,
   is_verified,
+  passport_number_ciphertext,
+  passport_number_last4,
+  passport_storage_path,
+  passport_original_filename,
+  passport_mime_type,
+  passport_file_size,
+  passport_uploaded_at,
+  is_profile_completed,
+  profile_completed_at,
+  profile_completion_required,
   created_at,
   updated_at
 `;
@@ -30,7 +40,6 @@ export async function findUserById(id: string): Promise<UserRow | null> {
     `SELECT ${USER_COLUMNS} FROM users WHERE id = $1`,
     [id],
   );
-
   return result.rows[0] ?? null;
 }
 
@@ -263,8 +272,8 @@ export async function setUserActive(id: string, isActive: boolean): Promise<User
 
 export async function promoteUserToAdmin(id: string, passwordHash?: string): Promise<UserRow | null> {
   const query = passwordHash
-    ? `UPDATE users SET role = 'ADMIN', password_hash = $1, is_verified = true, updated_at = NOW() WHERE id = $2 RETURNING ${USER_COLUMNS}`
-    : `UPDATE users SET role = 'ADMIN', is_verified = true, updated_at = NOW() WHERE id = $1 RETURNING ${USER_COLUMNS}`;
+    ? `UPDATE users SET role = 'ADMIN', password_hash = $1, is_verified = true, profile_completion_required = FALSE, updated_at = NOW() WHERE id = $2 RETURNING ${USER_COLUMNS}`
+    : `UPDATE users SET role = 'ADMIN', is_verified = true, profile_completion_required = FALSE, updated_at = NOW() WHERE id = $1 RETURNING ${USER_COLUMNS}`;
   const params = passwordHash ? [passwordHash, id] : [id];
   const result = await pool.query<UserRow>(query, params);
 
@@ -284,4 +293,95 @@ export async function updateUserCourseIds(
   );
 
   return result.rows[0] ?? null;
+}
+
+export function isIdentityProfileComplete(row: UserRow): boolean {
+  return Boolean(
+    row.name &&
+      row.phone &&
+      row.country &&
+      row.city &&
+      row.passport_number_ciphertext &&
+      row.passport_storage_path,
+  );
+}
+
+export async function refreshProfileCompletion(id: string): Promise<UserRow | null> {
+  const current = await findUserById(id);
+  if (!current) return null;
+  const complete = isIdentityProfileComplete(current);
+  const result = await pool.query<UserRow>(
+    `UPDATE users
+     SET is_profile_completed = $1,
+         profile_completed_at = CASE
+           WHEN $1 AND profile_completed_at IS NULL THEN NOW()
+           WHEN $1 THEN profile_completed_at
+           ELSE NULL
+         END,
+         updated_at = NOW()
+     WHERE id = $2
+     RETURNING ${USER_COLUMNS}`,
+    [complete, id],
+  );
+  return result.rows[0] ?? null;
+}
+
+export async function saveUserPassportNumber(
+  id: string,
+  ciphertext: string,
+  last4: string,
+): Promise<UserRow | null> {
+  await pool.query(
+    `UPDATE users
+     SET passport_number_ciphertext = $1,
+         passport_number_last4 = $2,
+         updated_at = NOW()
+     WHERE id = $3`,
+    [ciphertext, last4, id],
+  );
+  return refreshProfileCompletion(id);
+}
+
+export async function saveUserPassportDocument(
+  id: string,
+  input: {
+    storagePath: string;
+    originalFilename: string;
+    mimeType: string;
+    fileSize: number;
+  },
+): Promise<{ previousPath: string | null; user: UserRow | null }> {
+  const current = await findUserById(id);
+  const previousPath = current?.passport_storage_path ?? null;
+  await pool.query(
+    `UPDATE users
+     SET passport_storage_path = $1,
+         passport_original_filename = $2,
+         passport_mime_type = $3,
+         passport_file_size = $4,
+         passport_uploaded_at = NOW(),
+         updated_at = NOW()
+     WHERE id = $5`,
+    [input.storagePath, input.originalFilename, input.mimeType, input.fileSize, id],
+  );
+  return { previousPath, user: await refreshProfileCompletion(id) };
+}
+
+export async function insertPassportAccessLog(actorId: string, targetUserId: string, action: string): Promise<void> {
+  await pool.query(
+    `INSERT INTO passport_access_logs (actor_id, target_user_id, action)
+     VALUES ($1, $2, $3)`,
+    [actorId, targetUserId, action],
+  );
+}
+
+export async function listUsersMissingPassport(): Promise<Array<{ id: string; email: string; name: string }>> {
+  const result = await pool.query<{ id: string; email: string; name: string }>(
+    `SELECT id::text AS id, email, name
+     FROM users
+     WHERE role = 'USER'
+       AND (passport_number_ciphertext IS NULL OR passport_storage_path IS NULL)
+     ORDER BY created_at DESC`,
+  );
+  return result.rows;
 }

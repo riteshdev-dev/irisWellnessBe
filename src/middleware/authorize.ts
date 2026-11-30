@@ -8,7 +8,6 @@ export function authorize(...roles: UserRole[]) {
       next(new AppError(401, "Authentication required."));
       return;
     }
-     console.log('req.authUser.role===', req.authUser.role)
     if (!roles.includes(req.authUser.role)) {
       next(new AppError(403, "You do not have permission to access this resource."));
       return;
