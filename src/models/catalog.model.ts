@@ -78,12 +78,11 @@ export async function listCourses(input: {
 }) {
   const filters = ["TRUE"];
   const values: unknown[] = [];
-  console.log('input====>>>', input)
   if (input.publishedOnly) {
     filters.push(`c.status = 'published'`);
   }
   if (input.status) {
-    values.push(input.status);
+    values.push(input.status.toLowerCase());
     filters.push(`c.status = $${values.length}`);
   }
   if (input.categoryId) {
@@ -106,6 +105,16 @@ export async function listCourses(input: {
     [...values, input.page.pageSize, input.page.offset],
   );
   return { total: count.rows[0].total as number, rows: rows.rows };
+}
+
+export async function listPublishedCourseOptions(): Promise<Array<{ id: string; title: string }>> {
+  const result = await pool.query<{ id: string; title: string }>(
+    `SELECT id::text AS id, title
+     FROM courses
+     WHERE status = 'published'
+     ORDER BY title ASC`,
+  );
+  return result.rows;
 }
 
 export async function findCourse(id: string) {
@@ -412,7 +421,7 @@ export async function recalculateCourseProgress(courseId: string): Promise<void>
               (SELECT COUNT(*)::int
                FROM lesson_progress lp
                JOIN required r ON r.id = lp.lesson_id
-               WHERE lp.enrollment_id = e.id) AS done
+               WHERE lp.enrollment_id = e.id AND lp.completed_at IS NOT NULL) AS done
        FROM enrollments e
        WHERE e.course_id = $1
      )

@@ -1,4 +1,5 @@
 import { AppError } from "./AppError.js";
+import { normalizePassportNumber } from "./passportCrypto.js";
 import { normalizeCountry, normalizeInternationalPhone } from "./phone.js";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -205,6 +206,7 @@ export interface ProfileInput {
   courseIds?: string[];
   dateOfBirth: string | null;
   professionalDetails: string | null;
+  passportNumber?: string | null;
 }
 
 export function parseProfileInput(body: unknown): ProfileInput {
@@ -250,7 +252,9 @@ export function parseProfileInput(body: unknown): ProfileInput {
     fields.state = "State must be 100 characters or fewer.";
   }
 
-  if (city.length > 100) {
+  if (!city) {
+    fields.city = "Enter your city.";
+  } else if (city.length > 100) {
     fields.city = "City must be 100 characters or fewer.";
   }
 
@@ -275,6 +279,24 @@ export function parseProfileInput(body: unknown): ProfileInput {
     }
   }
 
+  let passportNumber: string | null | undefined;
+  if ("passportNumber" in record) {
+    const rawPassport = typeof record.passportNumber === "string" ? record.passportNumber : "";
+    if (!rawPassport.trim()) {
+      fields.passportNumber = "Enter your passport number.";
+      passportNumber = null;
+    } else {
+      passportNumber = normalizePassportNumber(rawPassport);
+      if (!passportNumber) {
+        fields.passportNumber = "Enter a valid passport number (5–20 letters or numbers).";
+      }
+    }
+  }
+
+  if (!country) {
+    fields.country = fields.country || "Select your country.";
+  }
+
   if (Object.keys(fields).length > 0 || !name || !country || !phone || !city) {
     throw new AppError(400, "Please correct the highlighted fields.", { fields });
   }
@@ -291,6 +313,7 @@ export function parseProfileInput(body: unknown): ProfileInput {
     city,
     dateOfBirth,
     professionalDetails: professionalDetails || null,
+    passportNumber,
   };
 }
 

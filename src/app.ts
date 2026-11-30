@@ -2,7 +2,6 @@
 import cors from "cors";
 import express from "express";
 import path from "node:path";
-import winston from "winston";
 
 import { authenticate } from "./middleware/authenticate.js";
 import { documentAccessController } from "./controllers/portal.controller.js";
@@ -10,58 +9,41 @@ import { errorHandler } from "./middleware/errorHandler.js";
 import adminRouter from "./routes/admin.routes.js";
 import authRouter from "./routes/auth.routes.js";
 import portalRouter from "./routes/portal.routes.js";
-// import aiRoutes from "./routes/ai.routes.js";
+import websiteRouter from "./routes/website.routes.js";
+import adminWebsiteRouter from "./routes/adminWebsite.routes.js";
+import aiRoutes from "./routes/ai.routes.js";
+import { env } from "./config/env.js";
+import { httpLogger } from "./middleware/httpLogger.js";
+import { ensureWebsiteFolders } from "./services/storage.js";
+import { logger } from "./utils/logger.js";
 
 const app = express();
-const clientOrigin = process.env.CLIENT_ORIGIN ?? "http://localhost:5173";
+const allowedOrigins = env().clientOrigins;
 const coursePdfDir = path.resolve("public", "course");
 const videoDir = path.resolve("public", "video");
-const certificatesDir = path.resolve("public", "certificates");
-
-// Winston Logger
-const logger = winston.createLogger({
-  level: "info",
-  format: winston.format.combine(
-    winston.format.timestamp(),
-    winston.format.colorize(),
-    winston.format.simple()
-  ),
-  transports: [new winston.transports.Console()],
-});
+const websiteDir = path.resolve("public", "website");
+void ensureWebsiteFolders();
 
 app.use(
   cors({
-    origin: clientOrigin,
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
     credentials: true,
   }),
 );
-console.log("========== APP.TS LOADED ==========");
-app.use(express.json({ limit: "256kb" }));
-// app.use("/api/ai", aiRoutes);
-app.use((req, res, next) => {
-  console.log("BACKEND HIT:", req.method, req.originalUrl);
-  next();
-});
-
-// REQUEST LOGGER - Routes se pehle
-app.use((req, res, next) => {
-  const startTime = Date.now();
-
-  logger.info(`Request: ${req.method} ${req.originalUrl}`);
-
-  res.on("finish", () => {
-    logger.info(
-      `Response: ${req.method} ${req.originalUrl} | Status: ${res.statusCode} | Duration: ${Date.now() - startTime}ms`
-    );
-  });
-
-  next();
-});
+app.use(express.json({ limit: "1mb" }));
+app.use(httpLogger);
+app.use("/api/ai", aiRoutes);
 
 app.get("/", (_req, res) => {
   res.json({
     success: true,
-    message: "Iris Wellness API is running",
+    message: "IRISH Wellness API is running",
   });
 });
 
@@ -72,8 +54,11 @@ app.use("/public/video", authenticate, express.static(videoDir));
 
 app.get(["/documents/:userFolder/:filename", "/public/documents/:userFolder/:filename"], authenticate, documentAccessController);
 
+app.use("/website", express.static(websiteDir));
 app.use("/api/auth", authRouter);
+app.use("/api/admin/website", adminWebsiteRouter);
 app.use("/api/admin", adminRouter);
+app.use("/api/website", websiteRouter);
 app.use("/api", portalRouter);
 
 app.use((_req, res) => {

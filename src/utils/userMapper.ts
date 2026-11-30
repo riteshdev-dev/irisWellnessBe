@@ -1,5 +1,7 @@
+import { env } from "../config/env.js";
 import type { PublicUser, UserRole, UserRow } from "../types/auth.js";
 import { AppError } from "./AppError.js";
+import { maskPassportNumber } from "./passportCrypto.js";
 
 export function assertRole(role: string): UserRole {
   if (role === "ADMIN" || role === "USER") {
@@ -31,6 +33,14 @@ export function toPublicUser(row: UserRow): PublicUser {
     isActive: row.is_active,
     role: assertRole(row.role),
     isVerified: row.is_verified,
+    isProfileCompleted: Boolean(row.is_profile_completed),
+    profileCompletionRequired:
+      assertRole(row.role) === "ADMIN"
+        ? false
+        : Boolean(row.profile_completion_required) || env().enforceProfileCompletionForExistingUsers,
+    passportUploaded: Boolean(row.passport_storage_path),
+    passportNumberMasked: row.passport_number_last4 ? `••••${row.passport_number_last4}` : maskPassportNumber(null),
+    passportOriginalFilename: row.passport_original_filename,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };

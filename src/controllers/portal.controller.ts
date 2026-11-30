@@ -5,31 +5,45 @@ import type { Request, Response } from "express";
 import multer from "multer";
 import QRCode from "qrcode";
 import { env } from "../config/env.js";
-import * as assessments from "../models/assessment.model.js";
 import * as catalog from "../models/catalog.model.js";
 import * as learning from "../models/learning.model.js";
 import * as records from "../models/records.model.js";
-import { findUserById, setUserActive, updateUserCourseIds, updateUserPhoto } from "../models/user.model.js";
+import {
+  findUserById,
+  insertPassportAccessLog,
+  saveUserPassportDocument,
+  setUserActive,
+  updateUserCourseIds,
+  updateUserPhoto,
+} from "../models/user.model.js";
 import { isUniqueViolation } from "../utils/pgError.js";
 import * as portal from "../services/portal.service.js";
-import { deleteStoredFile, documentsDir, mediaType, readStoredFile, saveUpload } from "../services/storage.js";
+import {
+  deletePassportFile,
+  deleteStoredFile,
+  documentsDir,
+  mediaType,
+  readPassportFile,
+  readStoredFile,
+  savePassportDocument,
+  saveProfilePhotoPng,
+  saveUpload,
+} from "../services/storage.js";
 import { updateProfile } from "../services/auth.service.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { AppError } from "../utils/AppError.js";
 import {
   optionalDate,
-  parseAnswers,
-  parseAssessmentInput,
   parseCategoryInput,
   parseCourseInput,
   parseIdOrder,
   parseLessonInput,
   parseModuleInput,
-  parseQuestionInput,
   requireId,
 } from "../utils/portalInput.js";
 import { parseProfileInput } from "../utils/validators.js";
 import { toPublicUser } from "../utils/userMapper.js";
+import { formatCertificateTitle } from "../utils/formatTitle.js";
 
 function actor(req: Request): string {
   if (!req.authUser) throw new AppError(401, "Authentication required.");
@@ -68,9 +82,10 @@ export const mediaController = asyncHandler(async (req, res) => {
   if (!rawParam || typeof rawParam !== "string") {
     throw new AppError(404, "File not found.");
   }
-  const buffer = await readStoredFile(rawParam);
-  res.setHeader("Content-Type", mediaType(rawParam));
-  res.setHeader("Cache-Control", "private, max-age=3600");
+  const mediaPath = rawParam.split("?")[0].split("#")[0];
+  const buffer = await readStoredFile(mediaPath);
+  res.setHeader("Content-Type", mediaType(mediaPath));
+  res.setHeader("Cache-Control", "private, no-store");
   res.send(buffer);
 });
 
@@ -84,17 +99,71 @@ export const profileController = asyncHandler(async (req, res) => {
   res.json({ success: true, message: "Profile updated.", data: { user } });
 });
 
+export const passportUploadController = asyncHandler(async (req, res) => {
+  const userId = actor(req);
+  const current = await findUserById(userId);
+  if (!current) throw new AppError(404, "Account not found.");
+  const stored = await savePassportDocument(userId, uploaded(req));
+  const saved = await saveUserPassportDocument(userId, {
+    storagePath: stored.relativePath,
+    originalFilename: stored.originalFilename,
+    mimeType: stored.mimeType,
+    fileSize: stored.size,
+  });
+  if (saved.previousPath && saved.previousPath !== stored.relativePath) {
+    await deletePassportFile(saved.previousPath);
+  }
+  await insertPassportAccessLog(userId, userId, "upload");
+  const user = saved.user ? toPublicUser(saved.user) : toPublicUser((await findUserById(userId))!);
+  res.json({ success: true, message: "Passport document uploaded.", data: { user } });
+});
+
+export const passportDownloadController = asyncHandler(async (req, res) => {
+  const requester = req.authUser;
+  if (!requester) throw new AppError(401, "Authentication required.");
+  const targetId = req.params.userId ? requireId(req.params.userId) : requester.id;
+  if (requester.role !== "ADMIN" && requester.id !== targetId) {
+    throw new AppError(403, "You can only access your own passport document.");
+  }
+  const target = await findUserById(targetId);
+  if (!target?.passport_storage_path) {
+    throw new AppError(404, "Passport document not found.");
+  }
+  const buffer = await readPassportFile(target.passport_storage_path);
+  await insertPassportAccessLog(requester.id, targetId, "view");
+  res.setHeader("Content-Type", target.passport_mime_type || "application/octet-stream");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader(
+    "Content-Disposition",
+    `inline; filename="${(target.passport_original_filename || "passport").replace(/"/g, "")}"`,
+  );
+  res.send(buffer);
+});
+
 export const profilePhotoController = asyncHandler(async (req, res) => {
   const userId = actor(req);
   const current = await findUserById(userId);
-  const filename = await saveUpload("image", uploaded(req));
-  const updated = await updateUserPhoto(userId, filename);
+  if (!current) throw new AppError(404, "Account not found.");
+  const storedPath = await saveProfilePhotoPng(userId, uploaded(req));
+  const updated = await updateUserPhoto(userId, storedPath);
   if (!updated) throw new AppError(404, "Account not found.");
-  await deleteStoredFile(current?.profile_photo);
+  const previous = current.profile_photo?.split("?")[0];
+  if (previous && previous !== storedPath) {
+    await deleteStoredFile(previous);
+  }
   res.json({ success: true, message: "Profile photo updated.", data: { user: toPublicUser(updated) } });
 });
 
 export const catalogController = asyncHandler(async (req, res) => {
+  if (req.query.all === "true" || req.query.all === "1") {
+    const items = await catalog.listPublishedCourseOptions();
+    res.json({
+      success: true,
+      message: "Courses loaded.",
+      data: { items, total: items.length, page: 1, pageSize: items.length },
+    });
+    return;
+  }
   const page = catalog.readPage(req.query);
   const result = await catalog.listCourses({
     publishedOnly: true,
@@ -132,30 +201,24 @@ export const completeLessonController = asyncHandler(async (req, res) => {
   res.json({ success: true, message: "Lesson marked complete.", data });
 });
 
-export const myAssessmentsController = asyncHandler(async (req, res) => {
-  const items = await portal.learnerAssessments(actor(req));
-  res.json({ success: true, message: "Assessments loaded.", data: { items } });
+export const lessonProgressController = asyncHandler(async (req, res) => {
+  const data = await portal.reportLessonProgress(actor(req), requireId(req.params.lessonId), {
+    currentTime: req.body?.currentTime,
+    duration: req.body?.duration,
+    ranges: req.body?.ranges,
+  });
+  res.json({ success: true, message: "Progress saved.", data });
 });
 
-export const assessmentHistoryController = asyncHandler(async (req, res) => {
-  const items = await assessments.listAttempts(actor(req), requireId(req.params.assessmentId));
-  res.json({ success: true, message: "Results loaded.", data: { items } });
+export const learnerAssessmentsRetiredController = asyncHandler(async (_req, res) => {
+  res.status(410).json({
+    success: false,
+    message: "Assessments are no longer part of certification. Complete all required course videos to receive a certificate.",
+  });
 });
 
-export const startAttemptController = asyncHandler(async (req, res) => {
-  const data = await portal.startAttempt(actor(req), requireId(req.params.assessmentId));
-  res.status(201).json({ success: true, message: "Assessment started.", data });
-});
-
-export const readAttemptController = asyncHandler(async (req, res) => {
-  const data = await portal.readAttempt(actor(req), requireId(req.params.attemptId));
-  res.json({ success: true, message: "Attempt loaded.", data });
-});
-
-export const submitAttemptController = asyncHandler(async (req, res) => {
-  const data = await portal.submitAttempt(actor(req), requireId(req.params.attemptId), parseAnswers(req.body));
-  res.json({ success: true, message: data.passed ? "You passed this assessment." : "Assessment submitted.", data });
-});
+export const readAttemptController = learnerAssessmentsRetiredController;
+export const submitAttemptController = learnerAssessmentsRetiredController;
 
 export const myCertificatesController = asyncHandler(async (req, res) => {
   const items = await records.listUserCertificates(actor(req));
@@ -195,9 +258,9 @@ export const certificatePdfController = asyncHandler(async (req, res) => {
   }
 
   // Active / current version: ensure saved in user's documents folder
-  const { buffer, filename } = await portal.ensureCertificatePdfSaved(certificate.id);
+  const { buffer } = await portal.ensureCertificatePdfSaved(certificate.id);
   res.setHeader("Content-Type", "application/pdf");
-  res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+  res.setHeader("Content-Disposition", `attachment; filename="${certificate.certificate_code}.pdf"`);
   res.send(buffer);
 });
 
@@ -259,18 +322,22 @@ export const verifyCertificateController = asyncHandler(async (req, res) => {
     message: "Certificate verified.",
     data: {
       certificateCode: certificate.certificate_code,
-      therapistName: certificate.therapist_name,
-      courseTitle: certificate.course_title,
+      therapistName: formatCertificateTitle(certificate.therapist_name),
+      courseTitle: formatCertificateTitle(certificate.course_title),
       issuedAt: certificate.issued_at,
     },
   });
 });
 
 export const certificateQrController = asyncHandler(async (req, res) => {
-  const code = typeof req.params.code === "string" ? req.params.code.trim() : "";
+  let code = typeof req.params.code === "string" ? req.params.code.trim() : "";
   if (!code) {
     res.status(400).json({ success: false, message: "Certificate code is required." });
     return;
+  }
+  // Normalize legacy STC prefix to IRISH prefix
+  if (code.toUpperCase().startsWith("STC-")) {
+    code = "IRISH-" + code.slice(4);
   }
   const clientOrigin = env().clientOrigin || "http://localhost:5173";
   const verifyUrl = `${clientOrigin}/certificates/verify/${encodeURIComponent(code)}`;
@@ -369,9 +436,7 @@ export const adminCoursesController = asyncHandler(async (req, res) => {
 });
 
 export const adminCourseController = asyncHandler(async (req, res) => {
-  console.log('console====',)
   const course = await catalog.findCourse(requireId(req.params.courseId));
-   console.log('course====>> ',course)
   if (!course) throw new AppError(404, "Course not found.");
   const structure = await catalog.listModules(course.id);
   res.json({ success: true, message: "Course loaded.", data: { course: courseJson(course), ...structure } });
@@ -379,7 +444,6 @@ export const adminCourseController = asyncHandler(async (req, res) => {
 
 export const createCourseController = asyncHandler(async (req, res) => {
   const input = parseCourseInput(req.body);
-  console.log('input===>>>', input)
   const id = await catalog.insertCourse({ ...input, createdBy: actor(req) });
   const course = await catalog.findCourse(id);
   res.status(201).json({ success: true, message: "Course created.", data: { course: courseJson(course) } });
@@ -429,7 +493,6 @@ export const deleteCourseController = asyncHandler(async (req, res) => {
 });
 
 export const createModuleController = asyncHandler(async (req, res) => {
-  console.log('rrrrrrrrrrrr')
   const courseId = requireId(req.params.courseId);
   if (!(await catalog.findCourse(courseId))) throw new AppError(404, "Course not found.");
   const input = parseModuleInput(req.body);
@@ -511,82 +574,15 @@ export const reorderLessonsController = asyncHandler(async (req, res) => {
   res.json({ success: true, message: "Lessons reordered." });
 });
 
-export const adminAssessmentsController = asyncHandler(async (req, res) => {
-  const q = typeof req.query.q === "string" ? req.query.q : undefined;
-  res.json({ success: true, message: "Assessments loaded.", data: { items: await assessments.listAssessments(q) } });
-});
-
-export const adminAssessmentController = asyncHandler(async (req, res) => {
-  const assessment = await assessments.findAssessment(requireId(req.params.assessmentId));
-  if (!assessment) throw new AppError(404, "Assessment not found.");
-  const paper = await assessments.listQuestions(assessment.id, true);
-  res.json({ success: true, message: "Assessment loaded.", data: { assessment, ...paper } });
-});
-
-export const createAssessmentController = asyncHandler(async (req, res) => {
-  const input = parseAssessmentInput(req.body);
-  if (!input.courseId) throw new AppError(400, "Select a course.", { fields: { courseId: "Select a course." } });
-  if (!(await catalog.findCourse(input.courseId))) throw new AppError(404, "Course not found.");
-  try {
-    const id = await assessments.insertAssessment(input);
-    res.status(201).json({ success: true, message: "Assessment created.", data: { id } });
-  } catch (error) {
-    if (isUniqueViolation(error)) throw new AppError(409, "This course already has an assessment.");
-    throw error;
-  }
-});
-
-export const updateAssessmentController = asyncHandler(async (req, res) => {
-  const input = parseAssessmentInput(req.body);
-  const updated = await assessments.updateAssessment(requireId(req.params.assessmentId), input);
-  if (!updated) throw new AppError(404, "Assessment not found.");
-  res.json({ success: true, message: "Assessment updated." });
-});
-
-export const deleteAssessmentController = asyncHandler(async (req, res) => {
-  if (!(await assessments.deleteAssessment(requireId(req.params.assessmentId)))) {
-    throw new AppError(404, "Assessment not found.");
-  }
-  res.json({ success: true, message: "Assessment deleted." });
-});
-
-export const createQuestionController = asyncHandler(async (req, res) => {
-  const assessmentId = requireId(req.params.assessmentId);
-  if (!(await assessments.findAssessment(assessmentId))) throw new AppError(404, "Assessment not found.");
-  const input = parseQuestionInput(req.body);
-  const id = await assessments.insertQuestion(
-    assessmentId,
-    input.prompt,
-    input.marks,
-    await assessments.nextQuestionOrder(assessmentId),
-    input.options,
-  );
-  res.status(201).json({ success: true, message: "Question added.", data: { id } });
-});
-
-export const updateQuestionController = asyncHandler(async (req, res) => {
-  const input = parseQuestionInput(req.body);
-  const assessmentId = await assessments.updateQuestion(requireId(req.params.questionId), input.prompt, input.marks, input.options);
-  if (!assessmentId) throw new AppError(404, "Question not found.");
-  res.json({ success: true, message: "Question updated." });
-});
-
-export const deleteQuestionController = asyncHandler(async (req, res) => {
-  if (!(await assessments.deleteQuestion(requireId(req.params.questionId)))) {
-    throw new AppError(404, "Question not found.");
-  }
-  res.json({ success: true, message: "Question deleted." });
-});
-
-export const adminResultsController = asyncHandler(async (req, res) => {
-  const page = catalog.readPage(req.query);
-  const result = await assessments.adminAttemptResults(page, typeof req.query.q === "string" ? req.query.q : undefined);
-  res.json({
-    success: true,
-    message: "Results loaded.",
-    data: { items: result.rows, total: result.total, page: page.page, pageSize: page.pageSize },
-  });
-});
+export const adminAssessmentsController = learnerAssessmentsRetiredController;
+export const adminAssessmentController = learnerAssessmentsRetiredController;
+export const createAssessmentController = learnerAssessmentsRetiredController;
+export const updateAssessmentController = learnerAssessmentsRetiredController;
+export const deleteAssessmentController = learnerAssessmentsRetiredController;
+export const createQuestionController = learnerAssessmentsRetiredController;
+export const updateQuestionController = learnerAssessmentsRetiredController;
+export const deleteQuestionController = learnerAssessmentsRetiredController;
+export const adminResultsController = learnerAssessmentsRetiredController;
 
 export const adminUsersController = asyncHandler(async (req, res) => {
   const page = catalog.readPage(req.query);
@@ -695,16 +691,7 @@ export const userStatusController = asyncHandler(async (req, res) => {
   });
 });
 
-export const reassignAssessmentController = asyncHandler(async (req, res) => {
-  const userId = requireId(req.params.userId);
-  const assessmentId = requireId(req.params.assessmentId);
-  const result = await portal.reassignAssessment(userId, assessmentId);
-  res.json({
-    success: true,
-    message: "Assessment re-created successfully. Therapist can now retake.",
-    data: result,
-  });
-});
+export const reassignAssessmentController = learnerAssessmentsRetiredController;
 
 export const adminEnrollmentsController = asyncHandler(async (req, res) => {
   const page = catalog.readPage(req.query);
@@ -795,9 +782,7 @@ export const reportExportController = asyncHandler(async (req, res) => {
     `Registrations,${summary.registrations}`,
     `Enrollments,${summary.enrollments}`,
     `Course completions,${summary.completions}`,
-    `Assessments submitted,${summary.assessments.submitted}`,
-    `Assessments passed,${summary.assessments.passed}`,
-    `Assessments failed,${summary.assessments.failed}`,
+    `Courses in progress,${summary.inProgress}`,
     `Certificates,${summary.certificates}`,
     "",
     "Course,Enrollments,Completed",
