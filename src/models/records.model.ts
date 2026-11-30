@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import pool from "../config/database.js";
 import type { Page } from "./catalog.model.js";
+import { isUniqueViolation } from "../utils/pgError.js";
 
 export async function findCertificateByEnrollment(enrollmentId: string) {
   const result = await pool.query(
@@ -11,27 +12,52 @@ export async function findCertificateByEnrollment(enrollmentId: string) {
   return result.rows[0] ?? null;
 }
 
+export async function findCertificateByUserAndCourse(userId: string, courseId: string) {
+  const result = await pool.query(
+    `SELECT id::text AS id, certificate_code, issued_at
+     FROM certificates
+     WHERE user_id = $1 AND course_id = $2
+     ORDER BY issued_at ASC
+     LIMIT 1`,
+    [userId, courseId],
+  );
+  return result.rows[0] ?? null;
+}
+
 export async function insertCertificate(input: {
   enrollmentId: string;
   userId: string;
   courseId: string;
   code: string;
 }) {
-  const result = await pool.query(
-    `INSERT INTO certificates (enrollment_id, user_id, course_id, certificate_code)
-     VALUES ($1,$2,$3,$4)
-     ON CONFLICT (enrollment_id) DO NOTHING
-     RETURNING id::text AS id, certificate_code, issued_at`,
-    [input.enrollmentId, input.userId, input.courseId, input.code],
-  );
-  if (result.rows[0]) {
-    return result.rows[0];
+  const existing = await findCertificateByUserAndCourse(input.userId, input.courseId);
+  if (existing) {
+    return existing;
   }
-  return findCertificateByEnrollment(input.enrollmentId);
+  try {
+    const result = await pool.query(
+      `INSERT INTO certificates (enrollment_id, user_id, course_id, certificate_code)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (enrollment_id) DO NOTHING
+       RETURNING id::text AS id, certificate_code, issued_at`,
+      [input.enrollmentId, input.userId, input.courseId, input.code],
+    );
+    if (result.rows[0]) {
+      return result.rows[0];
+    }
+  } catch (error) {
+    if (!isUniqueViolation(error)) {
+      throw error;
+    }
+  }
+  return (
+    (await findCertificateByEnrollment(input.enrollmentId)) ??
+    (await findCertificateByUserAndCourse(input.userId, input.courseId))
+  );
 }
 
 export function newCertificateCode(): string {
-  return `STC-${new Date().getUTCFullYear()}-${randomBytes(5).toString("hex").toUpperCase()}`;
+  return `IRISH-${new Date().getUTCFullYear()}-${randomBytes(5).toString("hex").toUpperCase()}`;
 }
 
 export async function listUserCertificates(userId: string) {
@@ -76,24 +102,44 @@ export async function findCertificate(id: string) {
 }
 
 export async function findCertificateByCode(code: string) {
+  const clean = typeof code === "string" ? code.trim() : "";
+  if (!clean) return null;
+  const upper = clean.toUpperCase();
+  const legacyMapped = upper.startsWith("STC-")
+    ? "IRISH-" + upper.slice(4)
+    : upper.startsWith("IRISH-")
+      ? "STC-" + upper.slice(6)
+      : upper;
+
   const result = await pool.query(
     `SELECT cert.id::text AS id, cert.certificate_code, cert.issued_at, cert.status, cert.version,
             c.title AS course_title, COALESCE(cert.recipient_name, u.name) AS therapist_name
      FROM certificates cert
      JOIN courses c ON c.id = cert.course_id
      JOIN users u ON u.id = cert.user_id
-     WHERE cert.certificate_code = $1`,
-    [code],
+     WHERE UPPER(TRIM(cert.certificate_code)) = $1
+        OR UPPER(TRIM(cert.certificate_code)) = $2
+        OR cert.certificate_code = $1
+        OR cert.certificate_code = $2`,
+    [upper, legacyMapped],
   );
   return result.rows[0] ?? null;
 }
 
 export async function listAdminCertificates(input: { q?: string; page: Page }) {
   const values: unknown[] = [];
-  const filter = input.q
-    ? `WHERE u.name ILIKE $1 OR cert.recipient_name ILIKE $1 OR u.email ILIKE $1 OR c.title ILIKE $1 OR cert.certificate_code ILIKE $1`
-    : "";
-  if (input.q) values.push(`%${input.q}%`);
+  let filter = "";
+  if (input.q) {
+    const q = input.q.trim();
+    values.push(`%${q}%`);
+    if (/^STC-/i.test(q)) {
+      const mapped = q.replace(/^STC-/i, "IRISH-");
+      values.push(`%${mapped}%`);
+      filter = `WHERE u.name ILIKE $1 OR cert.recipient_name ILIKE $1 OR u.email ILIKE $1 OR c.title ILIKE $1 OR cert.certificate_code ILIKE $1 OR cert.certificate_code ILIKE $2`;
+    } else {
+      filter = `WHERE u.name ILIKE $1 OR cert.recipient_name ILIKE $1 OR u.email ILIKE $1 OR c.title ILIKE $1 OR cert.certificate_code ILIKE $1`;
+    }
+  }
   const count = await pool.query(
     `SELECT COUNT(*)::int AS total
      FROM certificates cert
@@ -237,7 +283,7 @@ export async function listUserAssignedCourses(userId: string): Promise<Array<{ i
 
 export async function userLearningRecord(userId: string) {
   const enrollments = await pool.query(
-    `SELECT c.title AS course_title, e.status, e.progress_percent, e.enrolled_at
+    `SELECT c.title AS course_title, e.status, e.progress_percent, e.enrolled_at, e.completed_at
      FROM enrollments e JOIN courses c ON c.id = e.course_id
      WHERE e.user_id = $1 ORDER BY e.enrolled_at DESC`,
     [userId],
@@ -273,7 +319,9 @@ export async function searchUsers(input: { q?: string; role?: string; active?: s
   const where = filters.join(" AND ");
   const count = await pool.query(`SELECT COUNT(*)::int AS total FROM users WHERE ${where}`, values);
   const rows = await pool.query(
-    `SELECT id::text AS id, name, email, phone, role, is_active, is_verified, nationality, created_at
+    `SELECT id::text AS id, name, email, phone, role, is_active, is_verified, nationality, created_at,
+            is_profile_completed, (passport_storage_path IS NOT NULL) AS passport_uploaded,
+            CASE WHEN passport_number_last4 IS NOT NULL THEN '••••' || passport_number_last4 ELSE NULL END AS passport_number_masked
      FROM users
      WHERE ${where}
      ORDER BY created_at DESC
@@ -321,16 +369,12 @@ export async function reportSummary(from?: string, to?: string) {
     completionValues,
   );
 
-  const attemptValues: unknown[] = [];
-  const attemptDates = dateClause("submitted_at", from, to, attemptValues);
-  const attempts = await pool.query(
-    `SELECT
-       COUNT(*)::int AS submitted,
-       COUNT(*) FILTER (WHERE passed)::int AS passed,
-       COUNT(*) FILTER (WHERE passed = FALSE)::int AS failed
-     FROM assessment_attempts
-     WHERE submitted_at IS NOT NULL ${attemptDates.length ? `AND ${attemptDates.join(" AND ")}` : ""}`,
-    attemptValues,
+  const inProgressValues: unknown[] = [];
+  const inProgressDates = dateClause("enrolled_at", from, to, inProgressValues);
+  const inProgress = await pool.query(
+    `SELECT COUNT(*)::int AS total FROM enrollments
+     WHERE status = 'in_progress' ${inProgressDates.length ? `AND ${inProgressDates.join(" AND ")}` : ""}`,
+    inProgressValues,
   );
 
   const certificateValues: unknown[] = [];
@@ -359,7 +403,7 @@ export async function reportSummary(from?: string, to?: string) {
     registrations: registrations.rows[0].total as number,
     enrollments: enrollments.rows[0].total as number,
     completions: completions.rows[0].total as number,
-    assessments: attempts.rows[0],
+    inProgress: inProgress.rows[0].total as number,
     certificates: certificates.rows[0].total as number,
     courses: courses.rows,
   };

@@ -9,6 +9,7 @@ export interface AppEnv {
   isProduction: boolean;
   port: number;
   clientOrigin: string;
+  clientOrigins: string[];
   jwtSecret: string;
   jwtExpiresIn: string;
   otpProvider: OtpProvider;
@@ -29,6 +30,8 @@ export interface AppEnv {
     authToken: string;
     fromNumber: string;
   };
+  passportMaxBytes: number;
+  enforceProfileCompletionForExistingUsers: boolean;
 }
 
 function readNumber(name: string, fallback: number, max = 10_000): number {
@@ -43,6 +46,16 @@ function readNumber(name: string, fallback: number, max = 10_000): number {
   }
 
   return value;
+}
+
+function parseOrigins(): string[] {
+  const primary = process.env.CLIENT_ORIGIN ?? "http://localhost:5173";
+  const website = process.env.WEBSITE_ORIGIN ?? "http://localhost:5174";
+  const extras = (process.env.CLIENT_ORIGINS ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  return [...new Set([primary, website, ...extras])];
 }
 
 function readProvider(): OtpProvider {
@@ -69,6 +82,7 @@ export function loadEnv(): AppEnv {
     isProduction: nodeEnv === "production",
     port: readNumber("PORT", 5000, 65535),
     clientOrigin: process.env.CLIENT_ORIGIN ?? "http://localhost:5173",
+    clientOrigins: parseOrigins(),
     jwtSecret,
     jwtExpiresIn: process.env.JWT_EXPIRES_IN ?? "12h",
     otpProvider: readProvider(),
@@ -89,6 +103,8 @@ export function loadEnv(): AppEnv {
       authToken: process.env.TWILIO_AUTH_TOKEN ?? "",
       fromNumber: process.env.TWILIO_FROM_NUMBER ?? "",
     },
+    passportMaxBytes: Number(process.env.PASSPORT_MAX_BYTES) || 5 * 1024 * 1024,
+    enforceProfileCompletionForExistingUsers: process.env.ENFORCE_PROFILE_COMPLETION_ALL_USERS === "true",
   };
 }
 

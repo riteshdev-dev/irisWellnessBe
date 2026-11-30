@@ -19,6 +19,11 @@ export interface PublicUser {
   isActive: boolean;
   role: UserRole;
   isVerified: boolean;
+  isProfileCompleted: boolean;
+  profileCompletionRequired: boolean;
+  passportUploaded: boolean;
+  passportNumberMasked: string | null;
+  passportOriginalFilename: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -50,6 +55,16 @@ export interface UserRow {
   is_active: boolean;
   role: string;
   is_verified: boolean;
+  passport_number_ciphertext: string | null;
+  passport_number_last4: string | null;
+  passport_storage_path: string | null;
+  passport_original_filename: string | null;
+  passport_mime_type: string | null;
+  passport_file_size: number | null;
+  passport_uploaded_at: Date | string | null;
+  is_profile_completed: boolean;
+  profile_completed_at: Date | string | null;
+  profile_completion_required: boolean;
   created_at: Date;
   updated_at: Date;
 }

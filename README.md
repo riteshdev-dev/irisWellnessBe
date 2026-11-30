@@ -505,6 +505,28 @@ public/documents/*
 
 ---
 
+## Website CMS (public site + Admin APIs)
+
+Additive migration `007_website_cms.sql` creates website tables in the **same** PostgreSQL database. It does not drop or rewrite certification tables.
+
+```bash
+npm run migrate
+```
+
+Do not run this against production without a backup. The migrator records applied files in `schema_migrations`.
+
+### Public routes (`/api/website`)
+
+Read published content only. Contact and event registration are rate-limited.
+
+### Admin routes (`/api/admin/website`)
+
+Require existing JWT authentication and `ADMIN` role. Includes CRUD, publish/unpublish, media upload to `public/website/*`, enquiry/registration CSV export, and a statistics dashboard.
+
+Website uploads are stored under `public/website/{banners,services,programs,events,blogs,gallery,testimonials,branding}/` and are gitignored. Back up this directory in production. The storage helpers are local-disk based and can later be swapped for object storage.
+
+CORS allows `CLIENT_ORIGIN` (certification portal, default `http://localhost:5173`) and `WEBSITE_ORIGIN` (public site, default `http://localhost:5174`).
+
 ## License
 
 Confidential and proprietary. Developed for Iris Wellness.

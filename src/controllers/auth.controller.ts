@@ -14,6 +14,7 @@ import { verifyAccessToken } from "../services/token.service.js";
 import { AppError } from "../utils/AppError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { clearAccessTokenCookie, getAccessToken, setAccessTokenCookie } from "../utils/cookies.js";
+import { logger } from "../utils/logger.js";
 import {
   normalizeEmail,
   parseLoginInput,
@@ -64,13 +65,10 @@ export const verifyOtpController = asyncHandler(async (req: Request, res: Respon
 
 export const sendOtpController = asyncHandler(async (req: Request, res: Response) => {
   const challengeToken = typeof req.body.challengeToken === "string" ? req.body.challengeToken.trim() : "";
-
   if (!challengeToken) {
     throw new AppError(400, "Verification session token is missing.");
   }
-
   const challenge = await resendLoginOtp(challengeToken);
-
   res.status(200).json({
     success: true,
     message: "A new verification code was sent to your email.",

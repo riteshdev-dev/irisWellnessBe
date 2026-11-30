@@ -9,7 +9,9 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "migrate": "tsx src/db/migrate.ts",
-    "create-admin": "tsx src/scripts/createAdmin.ts"
+    "create-admin": "tsx src/scripts/createAdmin.ts",
+    "reconcile-certificates": "tsx src/scripts/reconcileCertificates.ts",
+    "refresh-certificate-pdfs": "tsx src/scripts/refreshStoredCertificatePdfs.ts"
   },
   "keywords": [],
   "author": "",
