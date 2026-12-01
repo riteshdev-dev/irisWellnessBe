@@ -118,7 +118,28 @@ export function env(): AppEnv {
 export function assertEnv(): void {
   const config = env();
 
+  if (!process.env.DB_HOST || !process.env.DB_NAME || !process.env.DB_USER) {
+    throw new Error("DB_HOST, DB_NAME, and DB_USER must be set");
+  }
+
   if (config.isProduction && config.otpProvider === "console") {
     throw new Error("OTP_PROVIDER=console cannot be used when NODE_ENV=production");
+  }
+
+  if (config.isProduction) {
+    for (const origin of config.clientOrigins) {
+      if (!origin.startsWith("https://") || origin.includes("localhost")) {
+        throw new Error(`Production client origins must be https and not localhost: ${origin}`);
+      }
+    }
+  }
+
+  const needsEmail = config.otpProvider === "email" || config.otpProvider === "both";
+  const needsSms = config.otpProvider === "sms" || config.otpProvider === "both";
+  if (config.isProduction && needsEmail && (!config.smtp.host || !config.smtp.from)) {
+    throw new Error("SMTP_HOST and SMTP_FROM are required when OTP_PROVIDER sends email");
+  }
+  if (config.isProduction && needsSms && (!config.twilio.accountSid || !config.twilio.authToken || !config.twilio.fromNumber)) {
+    throw new Error("TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER are required when OTP_PROVIDER sends SMS");
   }
 }

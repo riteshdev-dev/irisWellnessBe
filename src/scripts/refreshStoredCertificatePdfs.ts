@@ -1,7 +1,6 @@
-import { writeFile, mkdir } from "node:fs/promises";
-import path from "node:path";
 import pool from "../config/database.js";
 import { findCertificate } from "../models/records.model.js";
+import { putBytes } from "../services/objectStore.js";
 import { certificatePdf } from "../services/portal.service.js";
 
 async function refreshPdfs() {
@@ -20,9 +19,8 @@ async function refreshPdfs() {
       issued_at: cert.issued_at,
     });
 
-    const targetPath = path.resolve("public", String(cert.pdf_path).replace(/^\/+/, ""));
-    await mkdir(path.dirname(targetPath), { recursive: true });
-    await writeFile(targetPath, pdfBuffer);
+    const targetPath = String(cert.pdf_path).replace(/^\/+/, "");
+    await putBytes(targetPath, pdfBuffer, "application/pdf");
     console.log(`Updated PDF for cert ID ${cert.id} (${cert.certificate_code}) at ${cert.pdf_path}`);
   }
 

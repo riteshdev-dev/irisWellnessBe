@@ -1,8 +1,21 @@
 import "dotenv/config";
-import { Pool } from "pg";
+import { Pool, type PoolConfig } from "pg";
 import { logger } from "../utils/logger.js";
 
 let loggedPoolConnect = false;
+
+function databaseSsl(): PoolConfig["ssl"] {
+  const mode = (process.env.DB_SSL ?? "").trim().toLowerCase();
+  if (mode !== "true" && mode !== "require") {
+    return undefined;
+  }
+
+  return {
+    rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === "true",
+  };
+}
+
+const statementTimeout = Number(process.env.DB_STATEMENT_TIMEOUT_MS) || 30_000;
 
 const pool = new Pool({
   host: process.env.DB_HOST,
@@ -10,6 +23,10 @@ const pool = new Pool({
   database: process.env.DB_NAME,
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
+  max: Number(process.env.DB_POOL_MAX) || 10,
+  connectionTimeoutMillis: Number(process.env.DB_CONNECT_TIMEOUT_MS) || 10_000,
+  statement_timeout: statementTimeout,
+  ssl: databaseSsl(),
 });
 
 pool.on("connect", () => {
@@ -21,7 +38,7 @@ pool.on("connect", () => {
 });
 
 pool.on("error", (error) => {
-  console.error("PostgreSQL connection error:", error);
+  logger.error(error instanceof Error ? error.message : "PostgreSQL connection error");
 });
 
 export async function initAuthDatabase(): Promise<void> {
@@ -38,7 +55,7 @@ export async function initAuthDatabase(): Promise<void> {
     `);
     logger.info("Auth database schema initialized successfully");
   } catch (error) {
-    console.error("Auth database initialization error:", error);
+    logger.error(error instanceof Error ? error.message : "Auth database initialization error");
   }
 }
 

@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { AppError } from "../utils/AppError.js";
+import { mkdir } from "node:fs/promises";
+import { deleteKey, existsKey, logicalKey, putBytes, readBytes, usingRemoteStorage } from "./objectStore.js";
 
 const publicDir: string = path.resolve("public");
 export const coursePdfDir: string = path.join(publicDir, "course");
@@ -147,25 +147,14 @@ export function sanitizeBaseFilename(originalname: string | undefined, defaultBa
   return sanitized;
 }
 
-export async function getUniqueFilename(dir: string, baseName: string, ext: string): Promise<string> {
+async function uniqueObjectName(prefix: string, baseName: string, ext: string): Promise<string> {
   const extension = ext.startsWith(".") ? ext : `.${ext}`;
   let candidate = `${baseName}${extension}`;
-  let fullPath = path.join(dir, candidate);
-
   let counter = 1;
-  while (true) {
-    try {
-      await access(fullPath);
-      // File exists, append incremental counter
-      candidate = `${baseName}-${counter}${extension}`;
-      fullPath = path.join(dir, candidate);
-      counter++;
-    } catch {
-      // File does not exist, safe to use
-      break;
-    }
+  while (await existsKey(`${prefix}/${candidate}`)) {
+    candidate = `${baseName}-${counter}${extension}`;
+    counter += 1;
   }
-
   return candidate;
 }
 
@@ -194,27 +183,21 @@ export async function saveUpload(
   validateFileContent(kind, file.buffer);
 
   if (kind === "pdf") {
-    await mkdir(coursePdfDir, { recursive: true });
     const baseName = sanitizeBaseFilename(file.originalname, "course-document");
-    const uniqueFilename = await getUniqueFilename(coursePdfDir, baseName, "pdf");
-    const fullPath = path.join(coursePdfDir, uniqueFilename);
-    await writeFile(fullPath, file.buffer);
+    const uniqueFilename = await uniqueObjectName("course", baseName, "pdf");
+    await putBytes(`course/${uniqueFilename}`, file.buffer, "application/pdf");
     return `/course/${uniqueFilename}`;
   }
 
   if (kind === "video") {
-    await mkdir(videoDir, { recursive: true });
     const baseName = sanitizeBaseFilename(file.originalname, "course-video");
-    const uniqueFilename = await getUniqueFilename(videoDir, baseName, extension);
-    const fullPath = path.join(videoDir, uniqueFilename);
-    await writeFile(fullPath, file.buffer);
+    const uniqueFilename = await uniqueObjectName("video", baseName, extension);
+    await putBytes(`video/${uniqueFilename}`, file.buffer, file.mimetype);
     return `/video/${uniqueFilename}`;
   }
 
-  // Image uploads (profile photos, thumbnails)
-  await mkdir(uploadsDir, { recursive: true });
   const filename = `${kind}-${randomBytes(16).toString("hex")}.${extension}`;
-  await writeFile(path.join(uploadsDir, filename), file.buffer);
+  await putBytes(`legacy-uploads/${filename}`, file.buffer, file.mimetype);
   return filename;
 }
 
@@ -224,17 +207,13 @@ export async function saveProfilePhotoPng(
 ): Promise<string> {
   assertPngUpload(file, "Profile photo");
   const id = safeNumericUserId(userId);
-  const destDir = path.join(publicUploadsDir, id);
-  await mkdir(destDir, { recursive: true });
-  const fullPath = path.join(destDir, "profile-photo.png");
-  if (!fullPath.startsWith(destDir)) {
-    throw new AppError(400, "Invalid file path.");
-  }
-  await writeFile(fullPath, file.buffer);
-  return `uploads/${id}/profile-photo.png`;
+  const key = `uploads/${id}/profile-photo.png`;
+  await putBytes(key, file.buffer, "image/png");
+  return key;
 }
 
 export async function ensureWebsiteFolders(): Promise<void> {
+  if (usingRemoteStorage()) return;
   for (const folder of websiteFolders) {
     await mkdir(path.join(websiteDir, folder), { recursive: true });
   }
@@ -263,16 +242,11 @@ export async function saveWebsiteImage(
   }
   validateFileContent("image", file.buffer);
 
-  const destDir = path.join(websiteDir, folder);
-  await mkdir(destDir, { recursive: true });
   const baseName = sanitizeBaseFilename(file.originalname, "website-image");
   const uniqueName = `${baseName}-${randomBytes(8).toString("hex")}.${extension}`;
-  const fullPath = path.join(destDir, uniqueName);
-  if (!fullPath.startsWith(destDir)) {
-    throw new AppError(400, "Invalid file path.");
-  }
-  await writeFile(fullPath, file.buffer);
-  return `/website/${folder}/${uniqueName}`;
+  const key = `website/${folder}/${uniqueName}`;
+  await putBytes(key, file.buffer, file.mimetype);
+  return `/${key}`;
 }
 
 export function resolveStoredFile(inputPath: string): string {
@@ -294,76 +268,38 @@ export function resolveStoredFile(inputPath: string): string {
 
   const clean = normalized.replace(/^\/+/, "").split("?")[0].split("#")[0];
 
-  if (clean.startsWith("uploads/")) {
-    const relative = clean.slice("uploads/".length);
-    const target = path.resolve(publicUploadsDir, relative);
-    if (!target.startsWith(publicUploadsDir)) {
+  const contained = (root: string, relative: string) => {
+    const target = path.resolve(root, relative);
+    const comparison = path.relative(root, target);
+    if (comparison.startsWith("..") || path.isAbsolute(comparison)) {
       throw new AppError(403, "Access denied.");
     }
     return target;
+  };
+
+  if (clean.startsWith("uploads/")) {
+    return contained(publicUploadsDir, clean.slice("uploads/".length));
   }
 
   if (clean.startsWith("course/")) {
-    const relative = clean.slice("course/".length);
-    const target = path.resolve(coursePdfDir, relative);
-    if (!target.startsWith(coursePdfDir)) {
-      throw new AppError(403, "Access denied.");
-    }
-    return target;
+    return contained(coursePdfDir, clean.slice("course/".length));
   }
 
   if (clean.startsWith("video/")) {
-    const relative = clean.slice("video/".length);
-    const target = path.resolve(videoDir, relative);
-    if (!target.startsWith(videoDir)) {
-      throw new AppError(403, "Access denied.");
-    }
-    return target;
+    return contained(videoDir, clean.slice("video/".length));
   }
 
   if (clean.startsWith("website/")) {
-    const relative = clean.slice("website/".length);
-    const target = path.resolve(websiteDir, relative);
-    if (!target.startsWith(websiteDir)) {
-      throw new AppError(403, "Access denied.");
-    }
-    return target;
+    return contained(websiteDir, clean.slice("website/".length));
   }
 
   if (clean.startsWith("documents/")) {
-    const relative = clean.slice("documents/".length);
-    const target = path.resolve(documentsDir, relative);
-    if (!target.startsWith(documentsDir)) {
-      throw new AppError(403, "Access denied.");
-    }
-    return target;
+    return contained(documentsDir, clean.slice("documents/".length));
   }
 
   // Legacy or image file: check uploadsDir first
-  const targetUploads = path.resolve(uploadsDir, clean);
-  if (targetUploads.startsWith(uploadsDir) && existsSync(targetUploads)) {
-    return targetUploads;
-  }
-
-  // Check if file exists directly in public/course (without course/ prefix)
-  const targetCourse = path.resolve(coursePdfDir, clean);
-  if (targetCourse.startsWith(coursePdfDir) && existsSync(targetCourse)) {
-    return targetCourse;
-  }
-
-  // Check if file exists directly in public/video (without video/ prefix)
-  const targetVideo = path.resolve(videoDir, clean);
-  if (targetVideo.startsWith(videoDir) && existsSync(targetVideo)) {
-    return targetVideo;
-  }
-
-  // Check if file exists in public/uploads
-  const targetPublicUploads = path.resolve(publicDir, "uploads", clean);
-  if (targetPublicUploads.startsWith(publicDir) && existsSync(targetPublicUploads)) {
-    return targetPublicUploads;
-  }
-
-  return targetUploads;
+  const legacy = contained(uploadsDir, clean);
+  return legacy;
 }
 
 export async function savePassportDocument(
@@ -372,36 +308,29 @@ export async function savePassportDocument(
 ): Promise<{ relativePath: string; mimeType: string; size: number; originalFilename: string }> {
   assertPngUpload(file, "Passport photo");
   const safeUserId = safeNumericUserId(userId);
-  const destDir = path.join(privatePassportsDir, safeUserId);
-  await mkdir(destDir, { recursive: true });
-  const filename = "passport-photo.png";
-  const fullPath = path.join(destDir, filename);
-  if (!fullPath.startsWith(destDir)) {
-    throw new AppError(400, "Invalid file path.");
-  }
-  await writeFile(fullPath, file.buffer);
+  const relativePath = `${safeUserId}/passport-photo.png`;
+  await putBytes(`passports/${relativePath}`, file.buffer, "image/png");
   return {
-    relativePath: `${safeUserId}/${filename}`,
+    relativePath,
     mimeType: "image/png",
     size: file.size,
     originalFilename: "passport-photo.png",
   };
 }
 
-export function resolvePassportPath(relativePath: string): string {
-  if (!relativePath || relativePath.includes("..") || relativePath.includes("\0")) {
-    throw new AppError(400, "Invalid file path.");
+function passportKey(relativePath: string): string {
+  if (!relativePath || relativePath.includes("..") || relativePath.includes("\0") || relativePath.includes("/")) {
+    const parts = relativePath.split("/").filter(Boolean);
+    if (parts.length !== 2 || parts.some((part) => part === "." || part === "..")) {
+      throw new AppError(400, "Invalid file path.");
+    }
   }
-  const target = path.resolve(privatePassportsDir, relativePath);
-  if (!target.startsWith(privatePassportsDir)) {
-    throw new AppError(403, "Access denied.");
-  }
-  return target;
+  return logicalKey(`passports/${relativePath.replace(/^\/+/, "")}`);
 }
 
 export async function readPassportFile(relativePath: string): Promise<Buffer> {
   try {
-    return await readFile(resolvePassportPath(relativePath));
+    return await readBytes(passportKey(relativePath));
   } catch (error) {
     if (error instanceof AppError) throw error;
     throw new AppError(404, "Passport document not found.");
@@ -411,22 +340,14 @@ export async function readPassportFile(relativePath: string): Promise<Buffer> {
 export async function deletePassportFile(relativePath: string | null | undefined): Promise<void> {
   if (!relativePath) return;
   try {
-    await rm(resolvePassportPath(relativePath), { force: true });
+    await deleteKey(passportKey(relativePath));
   } catch {
     // ignore missing files
   }
 }
 
 export async function readStoredFile(filename: string): Promise<Buffer> {
-  try {
-    const filePath = resolveStoredFile(filename);
-    return await readFile(filePath);
-  } catch (error) {
-    if (error instanceof AppError) {
-      throw error;
-    }
-    throw new AppError(404, "File not found.");
-  }
+  return readBytes(logicalKey(filename));
 }
 
 export async function deleteStoredFile(filename: string | null | undefined): Promise<void> {
@@ -435,8 +356,7 @@ export async function deleteStoredFile(filename: string | null | undefined): Pro
   }
 
   try {
-    const filePath = resolveStoredFile(filename);
-    await rm(filePath, { force: true });
+    await deleteKey(logicalKey(filename));
   } catch {
     // Quietly ignore if already removed or missing
   }

@@ -1,6 +1,3 @@
-import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import path from "node:path";
 import PDFDocument from "pdfkit";
 import QRCode from "qrcode";
 import pool from "../config/database.js";
@@ -9,7 +6,8 @@ import * as assessments from "../models/assessment.model.js";
 import * as catalog from "../models/catalog.model.js";
 import * as learning from "../models/learning.model.js";
 import * as records from "../models/records.model.js";
-import { courseToCertificateSlug, documentsDir } from "./storage.js";
+import { existsKey, putBytes, readBytes } from "./objectStore.js";
+import { courseToCertificateSlug } from "./storage.js";
 import { AppError } from "../utils/AppError.js";
 import { isUniqueViolation } from "../utils/pgError.js";
 import { formatCertificateTitle } from "../utils/formatTitle.js";
@@ -525,21 +523,19 @@ export async function ensureCertificatePdfSaved(certificateId: string): Promise<
 
   const userId = String(certificate.user_id);
   const userFolder = `user-${userId}`;
-  const userDir = path.join(documentsDir, userFolder);
-  await mkdir(userDir, { recursive: true });
 
   const slug = courseToCertificateSlug(certificate.course_title);
   const version = Number(certificate.version) || 1;
   const filename = version > 1 ? `certificate-${slug}-v${version}.pdf` : `certificate-${slug}.pdf`;
-  const diskPath = path.join(userDir, filename);
-  const relativePath = `/documents/${userFolder}/${filename}`;
+  const diskPath = `documents/${userFolder}/${filename}`;
+  const relativePath = `/${diskPath}`;
 
   let buffer: Buffer;
-  if (existsSync(diskPath)) {
-    buffer = await readFile(diskPath);
+  if (await existsKey(diskPath)) {
+    buffer = await readBytes(diskPath);
   } else {
     buffer = await certificatePdf(certificate);
-    await writeFile(diskPath, buffer);
+    await putBytes(diskPath, buffer, "application/pdf");
   }
 
   if (certificate.pdf_path !== relativePath) {
@@ -565,8 +561,6 @@ export async function regenerateCertificate(input: {
 
   const userId = String(current.user_id);
   const userFolder = `user-${userId}`;
-  const userDir = path.join(documentsDir, userFolder);
-  await mkdir(userDir, { recursive: true });
 
   const slug = courseToCertificateSlug(current.course_title);
   const newVersion = (Number(current.version) || 1) + 1;
@@ -582,23 +576,23 @@ export async function regenerateCertificate(input: {
   // 1. Ensure previous PDF is safely preserved inside this user's folder
   const prevVersion = Number(current.version) || 1;
   const prevFilename = prevVersion > 1 ? `certificate-${slug}-v${prevVersion}.pdf` : `certificate-${slug}.pdf`;
-  const prevDiskPath = path.join(userDir, prevFilename);
-  const prevPdfRelativePath = `/documents/${userFolder}/${prevFilename}`;
+  const prevDiskPath = `documents/${userFolder}/${prevFilename}`;
+  const prevPdfRelativePath = `/${prevDiskPath}`;
 
-  if (!existsSync(prevDiskPath)) {
+  if (!(await existsKey(prevDiskPath))) {
     const prevPdfBuffer = await certificatePdf({
       certificate_code: current.certificate_code,
       therapist_name: previousName,
       course_title: current.course_title,
       issued_at: previousIssuedAt,
     });
-    await writeFile(prevDiskPath, prevPdfBuffer);
+    await putBytes(prevDiskPath, prevPdfBuffer, "application/pdf");
   }
 
   // 2. Generate and save new PDF inside this user's folder
   const newFilename = `certificate-${slug}-v${newVersion}.pdf`;
-  const newDiskPath = path.join(userDir, newFilename);
-  const newPdfRelativePath = `/documents/${userFolder}/${newFilename}`;
+  const newDiskPath = `documents/${userFolder}/${newFilename}`;
+  const newPdfRelativePath = `/${newDiskPath}`;
 
   const newPdfBuffer = await certificatePdf({
     certificate_code: current.certificate_code,
@@ -606,7 +600,7 @@ export async function regenerateCertificate(input: {
     course_title: current.course_title,
     issued_at: newIssuedAt,
   });
-  await writeFile(newDiskPath, newPdfBuffer);
+  await putBytes(newDiskPath, newPdfBuffer, "application/pdf");
 
   // 3. Write audit log
   await records.insertCertificateAuditLog({

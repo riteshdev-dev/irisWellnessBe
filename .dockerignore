@@ -1,0 +1,15 @@
+node_modules
+dist
+.git
+.env
+.env.*
+logs
+uploads
+storage
+public/course
+public/video
+public/documents
+public/website
+public/uploads
+*.md
+.otp-dev.log

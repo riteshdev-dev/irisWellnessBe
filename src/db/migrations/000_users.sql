@@ -1,0 +1,61 @@
+CREATE TABLE IF NOT EXISTS users (
+  id BIGSERIAL PRIMARY KEY,
+  name VARCHAR(255) NOT NULL,
+  email VARCHAR(255) UNIQUE NOT NULL,
+  phone VARCHAR(50),
+  password_hash TEXT,
+  role VARCHAR(50) NOT NULL DEFAULT 'USER',
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  phone_country_code VARCHAR(8),
+  phone_number VARCHAR(20),
+  phone_country_iso2 VARCHAR(2),
+  nationality VARCHAR(2),
+  country VARCHAR(2),
+  city VARCHAR(100),
+  state VARCHAR(100),
+  courseids TEXT[],
+  date_of_birth DATE,
+  professional_details TEXT,
+  profile_photo VARCHAR(160),
+  passport_number_ciphertext TEXT,
+  passport_number_last4 VARCHAR(4),
+  passport_storage_path TEXT,
+  passport_original_filename VARCHAR(255),
+  passport_mime_type VARCHAR(100),
+  passport_file_size INTEGER,
+  passport_uploaded_at TIMESTAMPTZ,
+  is_profile_completed BOOLEAN NOT NULL DEFAULT FALSE,
+  profile_completed_at TIMESTAMPTZ,
+  profile_completion_required BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(50) NOT NULL DEFAULT 'USER';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_country_code VARCHAR(8);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_number VARCHAR(20);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_country_iso2 VARCHAR(2);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS nationality VARCHAR(2);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS country VARCHAR(2);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(100);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS state VARCHAR(100);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS courseids TEXT[];
+ALTER TABLE users ADD COLUMN IF NOT EXISTS date_of_birth DATE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS professional_details TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_photo VARCHAR(160);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS passport_number_ciphertext TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS passport_number_last4 VARCHAR(4);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS passport_storage_path TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS passport_original_filename VARCHAR(255);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS passport_mime_type VARCHAR(100);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS passport_file_size INTEGER;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS passport_uploaded_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_profile_completed BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completion_required BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
