@@ -25,6 +25,7 @@ import {
   readPassportFile,
   readStoredFile,
   resolveStoredFile,
+  resolveSignatureImagePath,
   savePassportDocument,
   saveProfilePhotoPng,
   saveUpload,
@@ -32,6 +33,7 @@ import {
 import { updateProfile } from "../services/auth.service.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { AppError } from "../utils/AppError.js";
+import { logger } from "../utils/logger.js";
 import {
   optionalDate,
   parseCategoryInput,
@@ -368,6 +370,19 @@ export const certificateQrController = asyncHandler(async (req, res) => {
   res.setHeader("Content-Type", "image/png");
   res.setHeader("Cache-Control", "public, max-age=86400");
   res.send(buffer);
+});
+
+export const authorizedSignatureController = asyncHandler(async (_req, res) => {
+  const sigPath = resolveSignatureImagePath();
+  if (!sigPath) {
+    logger.warn("Authorized signature requested, but sign.png was not found on disk.");
+    res.status(404).json({ success: false, message: "Authorized signature image not found." });
+    return;
+  }
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  res.sendFile(sigPath);
 });
 
 export const adminDashboardController = asyncHandler(async (_req, res) => {

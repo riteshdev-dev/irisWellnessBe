@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
-import path from "node:path";
-import { AppError } from "../utils/AppError.js";
+import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { AppError } from "../utils/AppError.js";
 import { deleteKey, existsKey, logicalKey, putBytes, readBytes, usingRemoteStorage } from "./objectStore.js";
 
 const publicDir: string = path.resolve("public");
@@ -12,7 +14,49 @@ export const uploadsDir: string = path.resolve("uploads");
 export const websiteDir: string = path.join(publicDir, "website");
 export const privatePassportsDir: string = path.resolve("storage", "private", "passports");
 export const publicUploadsDir: string = path.join(publicDir, "uploads");
+export const signDir: string = path.join(publicDir, "sign");
 const identityPngMaxBytes = Number(process.env.PASSPORT_MAX_BYTES) || 5 * 1024 * 1024;
+
+export function resolveLogoImagePath(): string | null {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(publicDir, "logo.png"),
+    path.resolve("public", "logo.png"),
+    path.resolve(process.cwd(), "public", "logo.png"),
+    path.resolve(process.cwd(), "spaTherapistBe", "public", "logo.png"),
+    path.resolve(currentDir, "..", "..", "public", "logo.png"),
+    path.resolve(currentDir, "..", "public", "logo.png"),
+  ];
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
+
+export function resolveSignatureImagePath(): string | null {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(signDir, "sign.png"),
+    path.resolve("public", "sign", "sign.png"),
+    path.resolve(process.cwd(), "public", "sign", "sign.png"),
+    path.resolve(process.cwd(), "spaTherapistBe", "public", "sign", "sign.png"),
+    path.resolve(currentDir, "..", "..", "public", "sign", "sign.png"),
+    path.resolve(currentDir, "..", "public", "sign", "sign.png"),
+  ];
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
 
 const websiteFolders = ["banners", "services", "programs", "events", "blogs", "gallery", "testimonials", "branding"] as const;
 
