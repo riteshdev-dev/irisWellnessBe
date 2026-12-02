@@ -27,6 +27,7 @@ const allowedOrigins = env().clientOrigins;
 const coursePdfDir = path.resolve("public", "course");
 const videoDir = path.resolve("public", "video");
 const websiteDir = path.resolve("public", "website");
+const signDir = path.resolve("public", "sign");
 void ensureWebsiteFolders();
 
 function privateObjectRedirect(prefix: "course" | "video") {
@@ -108,6 +109,10 @@ if (usingRemoteStorage()) {
 }
 
 app.get(["/documents/:userFolder/:filename", "/public/documents/:userFolder/:filename"], authenticate, documentAccessController);
+app.use("/sign", express.static(signDir));
+app.use("/public/sign", express.static(signDir));
+app.use("/logo.png", (_req, res) => res.sendFile(path.resolve("public", "logo.png")));
+app.use("/public/logo.png", (_req, res) => res.sendFile(path.resolve("public", "logo.png")));
 app.use("/api/auth", authRouter);
 app.use("/api/admin/website", adminWebsiteRouter);
 app.use("/api/admin", adminRouter);
