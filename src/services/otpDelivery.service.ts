@@ -1,5 +1,3 @@
-import { appendFileSync } from "node:fs";
-import path from "node:path";
 import nodemailer from "nodemailer";
 import { env, type OtpProvider } from "../config/env.js";
 import { AppError } from "../utils/AppError.js";
@@ -87,14 +85,8 @@ function deliverConsole(recipient: OtpRecipient, code: string): void {
   }
 
   const phone = recipient.phone ? maskPhone(recipient.phone) : "none";
-  const line = `[OTP:dev-only] code=${code} email=${maskEmail(recipient.email)} phone=${phone}`;
-  logger.info(line);
-  console.log(`\n========== ${line} ==========\n`);
-  appendFileSync(
-    path.resolve(".otp-dev.log"),
-    `${new Date().toISOString()} ${recipient.email} ${code}\n`,
-    "utf8",
-  );
+  logger.info(`[OTP:dev-only] email=${maskEmail(recipient.email)} phone=${phone}`);
+  console.log(`\n========== IRISH Wellness dev OTP for ${maskEmail(recipient.email)}: ${code} ==========\n`);
 }
 
 export function maskedDestinationFor(recipient: OtpRecipient, provider: OtpProvider): string {

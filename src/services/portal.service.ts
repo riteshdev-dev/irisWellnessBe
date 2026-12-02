@@ -1,6 +1,4 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import path from "node:path";
 import PDFDocument from "pdfkit";
 import QRCode from "qrcode";
 import pool from "../config/database.js";
@@ -9,10 +7,12 @@ import * as assessments from "../models/assessment.model.js";
 import * as catalog from "../models/catalog.model.js";
 import * as learning from "../models/learning.model.js";
 import * as records from "../models/records.model.js";
-import { courseToCertificateSlug, documentsDir } from "./storage.js";
+import { existsKey, putBytes, readBytes } from "./objectStore.js";
+import { courseToCertificateSlug, resolveLogoImagePath, resolveSignatureImagePath } from "./storage.js";
 import { AppError } from "../utils/AppError.js";
 import { isUniqueViolation } from "../utils/pgError.js";
 import { formatCertificateTitle } from "../utils/formatTitle.js";
+import { logger } from "../utils/logger.js";
 import { mergeRanges, normalizeRange, watchedCoverage, type WatchRange } from "../utils/videoProgress.js";
 
 function sameIdSet(left: string[], right: string[]): boolean {
@@ -442,6 +442,50 @@ export async function submitAttempt(
   };
 }
 
+function drawCertificateStar(
+  document: InstanceType<typeof PDFDocument>,
+  cx: number,
+  cy: number,
+  outerRadius: number,
+  innerRadius: number,
+  fillColor: string,
+) {
+  const points = 5;
+  const step = Math.PI / points;
+  document.save();
+  for (let i = 0; i < points * 2; i++) {
+    const r = i % 2 === 0 ? outerRadius : innerRadius;
+    const angle = i * step - Math.PI / 2;
+    const x = cx + Math.cos(angle) * r;
+    const y = cy + Math.sin(angle) * r;
+    if (i === 0) {
+      document.moveTo(x, y);
+    } else {
+      document.lineTo(x, y);
+    }
+  }
+  document.closePath().fillColor(fillColor).fill();
+  document.restore();
+}
+
+function fitCertificateFontSize(
+  document: InstanceType<typeof PDFDocument>,
+  text: string,
+  fontName: string,
+  sizes: number[],
+  boxWidth: number,
+  maxHeight: number,
+): number {
+  for (const size of sizes) {
+    document.font(fontName).fontSize(size);
+    const height = document.heightOfString(text, { width: boxWidth, align: "center" });
+    if (height <= maxHeight) {
+      return size;
+    }
+  }
+  return sizes[sizes.length - 1];
+}
+
 export async function certificatePdf(certificate: {
   certificate_code: string;
   therapist_name: string;
@@ -449,65 +493,298 @@ export async function certificatePdf(certificate: {
   issued_at: Date | string;
 }): Promise<Buffer> {
   const issued = new Date(certificate.issued_at).toLocaleDateString("en-GB", {
-    day: "numeric",
+    day: "2-digit",
     month: "long",
     year: "numeric",
   });
   const verifyUrl = `${env().clientOrigin}/certificates/verify/${certificate.certificate_code}`;
-  const qr = await QRCode.toBuffer(verifyUrl, { width: 180, margin: 1 });
+  const qr = await QRCode.toBuffer(verifyUrl, {
+    width: 240,
+    margin: 1,
+    color: {
+      dark: "#1e463c",
+      light: "#ffffff",
+    },
+  });
 
-  const therapistName = formatCertificateTitle(certificate.therapist_name);
-  const courseTitle = formatCertificateTitle(certificate.course_title);
+  const therapistName = formatCertificateTitle(certificate.therapist_name) || "Certificate Holder";
+  const courseTitle = formatCertificateTitle(certificate.course_title) || "Training Course";
 
   return await new Promise((resolve, reject) => {
-    const document = new PDFDocument({ size: "A4", margin: 56 });
+    const pageWidth = 841.89;
+    const pageHeight = 595.28;
+    const document = new PDFDocument({ size: "A4", layout: "landscape", margin: 0 });
     const chunks: Buffer[] = [];
     document.on("data", (chunk: Buffer) => chunks.push(chunk));
     document.on("end", () => resolve(Buffer.concat(chunks)));
     document.on("error", reject);
 
-    document.rect(28, 28, 539, 786).lineWidth(1.5).strokeColor("#1e463c").stroke();
-    document.rect(38, 38, 519, 766).lineWidth(0.4).strokeColor("#9c7b52").stroke();
-    document.fillColor("#1e463c").font("Times-Bold").fontSize(28).text("IRISH Wellness", 56, 92, {
+    // Clean white page background
+    document.rect(0, 0, pageWidth, pageHeight).fill("#ffffff");
+
+    // Framed artboard bounds (consistent on screen and print)
+    const margin = 14;
+    const x0 = margin;
+    const y0 = margin;
+    const aw = pageWidth - margin * 2;
+    const ah = pageHeight - margin * 2;
+
+    // Subtle crisp frame background
+    document.rect(x0, y0, aw, ah).fill("#ffffff");
+
+    // Left geometric artwork clipped cleanly inside the framed artboard
+    document.save();
+    document.rect(x0, y0, aw, ah).clip();
+
+    // 1. Light ivory geometric shape
+    document
+      .moveTo(x0 + 0.24 * aw, y0)
+      .lineTo(x0 + 0.415 * aw, y0)
+      .lineTo(x0 + 0.22 * aw, y0 + 0.56 * ah)
+      .lineTo(x0 + 0.1 * aw, y0 + 0.4 * ah)
+      .closePath()
+      .fill("#ecebe4");
+
+    // 2. Top-left emerald green shape
+    document
+      .moveTo(x0, y0)
+      .lineTo(x0 + 0.255 * aw, y0)
+      .lineTo(x0 + 0.135 * aw, y0 + 0.42 * ah)
+      .lineTo(x0, y0 + 0.22 * ah)
+      .closePath()
+      .fill("#0d5c43");
+
+    // 3. Middle dark pine green band
+    document
+      .moveTo(x0, y0 + 0.215 * ah)
+      .lineTo(x0 + 0.312 * aw, y0 + 0.695 * ah)
+      .lineTo(x0 + 0.2 * aw, y0 + 0.96 * ah)
+      .lineTo(x0, y0 + 0.54 * ah)
+      .closePath()
+      .fill("#114f3c");
+
+    // 4. Bottom deep forest green corner (creates crisp lower chevron notch)
+    document
+      .moveTo(x0, y0 + 0.535 * ah)
+      .lineTo(x0 + 0.282 * aw, y0 + ah)
+      .lineTo(x0, y0 + ah)
+      .closePath()
+      .fill("#0d4031");
+
+    document.restore();
+
+    // Outer hairline border around the artboard
+    document.rect(x0, y0, aw, ah).lineWidth(0.8).strokeColor("#dce2df").stroke();
+
+    // Decorative golden achievement badge on the left geometric panel
+    const badgeCx = x0 + 0.172 * aw;
+    const badgeCy = y0 + 0.3 * ah;
+    const badgeOuterR = 0.064 * aw;
+    document.circle(badgeCx, badgeCy, badgeOuterR).fill("#b5872f");
+    document.circle(badgeCx, badgeCy, badgeOuterR * 0.855).fill("#e4c16d");
+    document
+      .save()
+      .circle(badgeCx, badgeCy, badgeOuterR * 0.7)
+      .lineWidth(1.8)
+      .dash(2.2, { space: 3.4 })
+      .strokeColor("#fdf8ea")
+      .stroke()
+      .undash()
+      .restore();
+    drawCertificateStar(document, badgeCx, badgeCy, badgeOuterR * 0.42, badgeOuterR * 0.175, "#fcf7ea");
+
+    // Main content column bounds (clean white area on the right)
+    const contentLeft = 290;
+    const contentRight = 782;
+    const contentWidth = contentRight - contentLeft; // 492
+    const contentCenter = contentLeft + contentWidth / 2; // 536
+
+    // Top center official IRISH Wellness logo
+    const logoPath = resolveLogoImagePath();
+    if (logoPath && existsSync(logoPath)) {
+      const logoMaxW = 120;
+      const logoMaxH = 62;
+      const logoX = Math.round(contentCenter - logoMaxW / 2);
+      const logoY = 40;
+      document.image(logoPath, logoX, logoY, {
+        fit: [logoMaxW, logoMaxH],
+        align: "center",
+      });
+    } else {
+      logger.warn("Official logo not found at public/logo.png. Certificate PDF generated with text heading.");
+      document.fillColor("#124b39").font("Times-Bold").fontSize(26).text("IRISH WELLNESS", contentLeft, 56, {
+        width: contentWidth,
+        align: "center",
+      });
+    }
+
+    // Main Certificate Heading
+    document
+      .fillColor("#124b39")
+      .font("Times-Roman")
+      .fontSize(27)
+      .text("CERTIFICATE", contentLeft, 118, {
+        width: contentWidth,
+        align: "center",
+        characterSpacing: 5,
+      });
+
+    document
+      .fillColor("#1a5240")
+      .font("Helvetica")
+      .fontSize(12.5)
+      .text("OF COMPLETION", contentLeft, 152, {
+        width: contentWidth,
+        align: "center",
+        characterSpacing: 4.5,
+      });
+
+    // "This Certifies That"
+    document
+      .fillColor("#52625b")
+      .font("Helvetica")
+      .fontSize(11.5)
+      .text("This Certifies That", contentLeft, 188, {
+        width: contentWidth,
+        align: "center",
+      });
+
+    // Dynamic Recipient Name in elegant golden italic serif
+    const textBoxLeft = contentLeft + 12;
+    const textBoxWidth = contentWidth - 24; // 468
+    const nameSize = fitCertificateFontSize(
+      document,
+      therapistName,
+      "Times-BoldItalic",
+      [33, 29, 25, 22, 19],
+      textBoxWidth,
+      54,
+    );
+    const nameY = 210;
+    document.fillColor("#b48732").font("Times-BoldItalic").fontSize(nameSize);
+    const nameHeight = document.heightOfString(therapistName, { width: textBoxWidth, align: "center" });
+    document.text(therapistName, textBoxLeft, nameY, {
+      width: textBoxWidth,
       align: "center",
     });
-    document.fillColor("#9c7b52").font("Times-Roman").fontSize(13).text("Certificate of Completion", {
+
+    // "Has Successfully Completed The Training Course"
+    const subtitleY = Math.max(256, Math.round(nameY + nameHeight + 10));
+    document
+      .fillColor("#52625b")
+      .font("Helvetica")
+      .fontSize(11.5)
+      .text("Has Successfully Completed The Training Course", contentLeft, subtitleY, {
+        width: contentWidth,
+        align: "center",
+      });
+
+    // Dynamic Course Name in bold dark green
+    const courseY = subtitleY + 21;
+    const maxCourseHeight = Math.max(26, 336 - courseY);
+    const courseSize = fitCertificateFontSize(
+      document,
+      courseTitle,
+      "Times-Bold",
+      [20, 17.5, 15.5, 14, 12.5],
+      textBoxWidth,
+      maxCourseHeight,
+    );
+    document.fillColor("#104635").font("Times-Bold").fontSize(courseSize).text(courseTitle, textBoxLeft, courseY, {
+      width: textBoxWidth,
       align: "center",
     });
-    document.moveDown(1.8);
-    document.fillColor("#1b2421").font("Times-Roman").fontSize(14).text("This Certifies That", { align: "center" });
-    document.moveDown(0.6);
-    document.font("Times-Bold").fontSize(26).text(therapistName, { align: "center" });
-    document.moveDown(0.7);
-    document.font("Times-Roman").fontSize(14).text("Has Successfully Completed The Training Course", { align: "center" });
-    document.moveDown(0.5);
-    document.font("Times-Bold").fontSize(20).text(courseTitle, { align: "center" });
 
-    // QR code placed directly below the course title with a small, consistent 18px gap
-    const qrSize = 115;
-    const qrGap = 18;
-    const qrY = Math.round(document.y + qrGap);
-    const qrX = Math.round((595.28 - qrSize) / 2);
-    document.image(qr, qrX, qrY, { width: qrSize, height: qrSize });
+    // Lower-left functional QR Code
+    const qrColCenter = 404;
+    const qrBoxSize = 90;
+    const qrBoxX = Math.round(qrColCenter - qrBoxSize / 2);
+    const qrBoxY = 348;
+    document.rect(qrBoxX, qrBoxY, qrBoxSize, qrBoxSize).fillAndStroke("#ffffff", "#dce2df");
 
-    const captionY = qrY + qrSize + 7;
-    document.fillColor("#64766d").font("Times-Roman").fontSize(10.5).text("Scan To Verify This Certificate", 56, captionY, { align: "center" });
+    const qrImgSize = 82;
+    const qrImgX = Math.round(qrColCenter - qrImgSize / 2);
+    const qrImgY = qrBoxY + 4;
+    document.image(qr, qrImgX, qrImgY, { width: qrImgSize, height: qrImgSize });
 
-    // Certificate Issuer / Authorized Signatory (balanced vertical position)
-    const sigLineWidth = 160;
-    const sigLineX = Math.round((595.28 - sigLineWidth) / 2);
-    const sigY = 605;
+    document
+      .fillColor("#2f4f44")
+      .font("Helvetica")
+      .fontSize(9.2)
+      .text("Scan To Verify This Certificate", qrColCenter - 95, qrBoxY + qrBoxSize + 8, {
+        width: 190,
+        align: "center",
+      });
 
-    document.moveTo(sigLineX, sigY).lineTo(sigLineX + sigLineWidth, sigY).lineWidth(1).strokeColor("#1e463c").stroke();
-    document.fillColor("#1e463c").font("Times-Bold").fontSize(11).text("Dr. Vishnukant Sharma", 56, sigY + 8, { align: "center" });
-    document.fillColor("#1b2421").font("Times-Roman").fontSize(10).text("Authorized Signatory", 56, sigY + 22, { align: "center" });
-    document.fillColor("#556b63").font("Times-Roman").fontSize(10).text("IRISH Wellness", 56, sigY + 35, { align: "center" });
+    // Lower-right Authorized Signature & Signatory
+    const sigColCenter = 668;
+    const sigLineWidth = 176;
+    const sigLineX = Math.round(sigColCenter - sigLineWidth / 2);
+    const sigLineY = 422;
 
-    // Certificate Footer (matching preview design: ID on left, Issued Date on right)
-    document.moveTo(56, 750).lineTo(539, 750).lineWidth(0.5).strokeColor("#dfd4bc").stroke();
-    document.fillColor("#69786f").font("Times-Roman").fontSize(10);
-    document.text(`ID: ${certificate.certificate_code}`, 56, 758, { align: "left", lineBreak: false });
-    document.text(`Issued: ${issued}`, 56, 758, { width: 483, align: "right" });
+    const signaturePath = resolveSignatureImagePath();
+    if (signaturePath && existsSync(signaturePath)) {
+      try {
+        const sigMaxHeight = 44;
+        const sigImageY = sigLineY - sigMaxHeight - 4;
+        document.image(signaturePath, sigLineX + 18, sigImageY, {
+          fit: [sigLineWidth - 36, sigMaxHeight],
+          align: "center",
+          valign: "bottom",
+        });
+      } catch (err) {
+        logger.warn(
+          "Failed to embed authorized signature image in certificate PDF: " +
+            (err instanceof Error ? err.message : String(err)),
+        );
+      }
+    } else {
+      logger.warn(
+        "Authorized signature image not found at public/sign/sign.png. Certificate PDF generated without signature image.",
+      );
+    }
+
+    document
+      .moveTo(sigLineX, sigLineY)
+      .lineTo(sigLineX + sigLineWidth, sigLineY)
+      .lineWidth(1.1)
+      .strokeColor("#b78b36")
+      .stroke();
+
+    document
+      .fillColor("#124b39")
+      .font("Helvetica-Bold")
+      .fontSize(11)
+      .text("Dr. Vishnukant Sharma", sigColCenter - 105, sigLineY + 8, { width: 210, align: "center" });
+    document
+      .fillColor("#4f5f58")
+      .font("Helvetica")
+      .fontSize(9.5)
+      .text("Authorized Signatory", sigColCenter - 105, sigLineY + 23, { width: 210, align: "center" });
+    document
+      .fillColor("#4f5f58")
+      .font("Helvetica")
+      .fontSize(9.5)
+      .text("IRISH Wellness", sigColCenter - 105, sigLineY + 36, { width: 210, align: "center" });
+
+    // Footer row: horizontal divider + bottom-left ID + bottom-right Issued Date
+    document
+      .moveTo(contentLeft, 510)
+      .lineTo(contentRight, 510)
+      .lineWidth(0.75)
+      .strokeColor("#d4dbd7")
+      .stroke();
+
+    document.fillColor("#4d5d56").font("Helvetica").fontSize(9.5);
+    document.text(`ID: ${certificate.certificate_code}`, contentLeft, 522, {
+      align: "left",
+      lineBreak: false,
+    });
+    document.text(`Issued: ${issued}`, contentLeft, 522, {
+      width: contentWidth,
+      align: "right",
+    });
+
     document.end();
   });
 }
@@ -525,21 +802,19 @@ export async function ensureCertificatePdfSaved(certificateId: string): Promise<
 
   const userId = String(certificate.user_id);
   const userFolder = `user-${userId}`;
-  const userDir = path.join(documentsDir, userFolder);
-  await mkdir(userDir, { recursive: true });
 
   const slug = courseToCertificateSlug(certificate.course_title);
   const version = Number(certificate.version) || 1;
   const filename = version > 1 ? `certificate-${slug}-v${version}.pdf` : `certificate-${slug}.pdf`;
-  const diskPath = path.join(userDir, filename);
-  const relativePath = `/documents/${userFolder}/${filename}`;
+  const diskPath = `documents/${userFolder}/${filename}`;
+  const relativePath = `/${diskPath}`;
 
   let buffer: Buffer;
-  if (existsSync(diskPath)) {
-    buffer = await readFile(diskPath);
+  if (await existsKey(diskPath)) {
+    buffer = await readBytes(diskPath);
   } else {
     buffer = await certificatePdf(certificate);
-    await writeFile(diskPath, buffer);
+    await putBytes(diskPath, buffer, "application/pdf");
   }
 
   if (certificate.pdf_path !== relativePath) {
@@ -565,8 +840,6 @@ export async function regenerateCertificate(input: {
 
   const userId = String(current.user_id);
   const userFolder = `user-${userId}`;
-  const userDir = path.join(documentsDir, userFolder);
-  await mkdir(userDir, { recursive: true });
 
   const slug = courseToCertificateSlug(current.course_title);
   const newVersion = (Number(current.version) || 1) + 1;
@@ -582,23 +855,23 @@ export async function regenerateCertificate(input: {
   // 1. Ensure previous PDF is safely preserved inside this user's folder
   const prevVersion = Number(current.version) || 1;
   const prevFilename = prevVersion > 1 ? `certificate-${slug}-v${prevVersion}.pdf` : `certificate-${slug}.pdf`;
-  const prevDiskPath = path.join(userDir, prevFilename);
-  const prevPdfRelativePath = `/documents/${userFolder}/${prevFilename}`;
+  const prevDiskPath = `documents/${userFolder}/${prevFilename}`;
+  const prevPdfRelativePath = `/${prevDiskPath}`;
 
-  if (!existsSync(prevDiskPath)) {
+  if (!(await existsKey(prevDiskPath))) {
     const prevPdfBuffer = await certificatePdf({
       certificate_code: current.certificate_code,
       therapist_name: previousName,
       course_title: current.course_title,
       issued_at: previousIssuedAt,
     });
-    await writeFile(prevDiskPath, prevPdfBuffer);
+    await putBytes(prevDiskPath, prevPdfBuffer, "application/pdf");
   }
 
   // 2. Generate and save new PDF inside this user's folder
   const newFilename = `certificate-${slug}-v${newVersion}.pdf`;
-  const newDiskPath = path.join(userDir, newFilename);
-  const newPdfRelativePath = `/documents/${userFolder}/${newFilename}`;
+  const newDiskPath = `documents/${userFolder}/${newFilename}`;
+  const newPdfRelativePath = `/${newDiskPath}`;
 
   const newPdfBuffer = await certificatePdf({
     certificate_code: current.certificate_code,
@@ -606,7 +879,7 @@ export async function regenerateCertificate(input: {
     course_title: current.course_title,
     issued_at: newIssuedAt,
   });
-  await writeFile(newDiskPath, newPdfBuffer);
+  await putBytes(newDiskPath, newPdfBuffer, "application/pdf");
 
   // 3. Write audit log
   await records.insertCertificateAuditLog({

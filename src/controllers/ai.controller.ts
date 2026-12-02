@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import { generateAIResponse } from "../services/ai.service.js";
+import { AppError } from "../utils/AppError.js";
 
 export const chatWithAI = async (
   req: Request,
@@ -14,7 +15,6 @@ export const chatWithAI = async (
         message: "Question is required",
       });
     }
-    console.log('question====>>', question)
     const answer = await generateAIResponse(question);
      
     return res.status(200).json({
@@ -23,8 +23,14 @@ export const chatWithAI = async (
     });
 
   } catch (error) {
-    console.error("AI Error:", error);
+    if (error instanceof AppError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
 
+    console.error(error instanceof Error ? error.message : "AI request failed");
     return res.status(500).json({
       success: false,
       message: "Failed to generate AI response",

@@ -31,22 +31,23 @@
 
 import Groq from "groq-sdk";
 import dotenv from "dotenv";
+import { AppError } from "../utils/AppError.js";
 import { retrieveCourseData } from "./rag.service.js";
 
 dotenv.config();
 
 const apiKey = process.env.GROQ_API_KEY?.trim();
+const ai = apiKey ? new Groq({ apiKey }) : null;
 
-if (!apiKey) {
-  throw new Error("GROQ_API_KEY is missing");
+function requireAi(): Groq {
+  if (!ai) {
+    throw new AppError(503, "The assistant is not configured.");
+  }
+  return ai;
 }
 
-const ai = new Groq({
-  apiKey: apiKey,
-});
-
 export const extractKeyword = async (question: string) => {
-  const response = await ai.chat.completions.create({
+  const response = await requireAi().chat.completions.create({
     model: "openai/gpt-oss-20b",
     messages: [
       {
@@ -72,21 +73,10 @@ export const extractKeyword = async (question: string) => {
 
 export const generateAIResponse = async (question: string) => {
 
-  // Step 1: Retrieval
-const keyword = await extractKeyword(question);
-
-console.log("Extracted Keyword:", keyword);
-
-const courses = await retrieveCourseData(
-  keyword.toUpperCase() === "ALL" ? "" : keyword
-);
-
-console.log("Retrieved Courses:", courses);
-
-const context = JSON.stringify(courses);
-  console.log('context====>>>>', context)
-  // Step 3: LLM Generation
-  const response = await ai.chat.completions.create({
+  const keyword = await extractKeyword(question);
+  const courses = await retrieveCourseData(keyword.toUpperCase() === "ALL" ? "" : keyword);
+  const context = JSON.stringify(courses);
+  const response = await requireAi().chat.completions.create({
     model: "openai/gpt-oss-20b",
     messages: [
       {

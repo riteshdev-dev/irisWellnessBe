@@ -1,5 +1,3 @@
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { Request, Response } from "express";
 import multer from "multer";
@@ -18,6 +16,7 @@ import {
 } from "../models/user.model.js";
 import { isUniqueViolation } from "../utils/pgError.js";
 import * as portal from "../services/portal.service.js";
+import { existsKey, redirectUrlForStoredFile } from "../services/objectStore.js";
 import {
   deletePassportFile,
   deleteStoredFile,
@@ -25,6 +24,8 @@ import {
   mediaType,
   readPassportFile,
   readStoredFile,
+  resolveStoredFile,
+  resolveSignatureImagePath,
   savePassportDocument,
   saveProfilePhotoPng,
   saveUpload,
@@ -32,6 +33,7 @@ import {
 import { updateProfile } from "../services/auth.service.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { AppError } from "../utils/AppError.js";
+import { logger } from "../utils/logger.js";
 import {
   optionalDate,
   parseCategoryInput,
@@ -83,10 +85,19 @@ export const mediaController = asyncHandler(async (req, res) => {
     throw new AppError(404, "File not found.");
   }
   const mediaPath = rawParam.split("?")[0].split("#")[0];
-  const buffer = await readStoredFile(mediaPath);
+  const redirectUrl = await redirectUrlForStoredFile(mediaPath);
+  if (redirectUrl) {
+    res.redirect(302, redirectUrl);
+    return;
+  }
+  const filePath = resolveStoredFile(mediaPath);
   res.setHeader("Content-Type", mediaType(mediaPath));
   res.setHeader("Cache-Control", "private, no-store");
-  res.send(buffer);
+  res.sendFile(filePath, (error) => {
+    if (error && !res.headersSent) {
+      res.status(404).json({ success: false, message: "File not found." });
+    }
+  });
 });
 
 export const userDashboardController = asyncHandler(async (req, res) => {
@@ -236,11 +247,12 @@ export const certificatePdfController = asyncHandler(async (req, res) => {
     const logs = await records.listCertificateAuditLogs(certificate.id);
     const matchedLog = logs.find((l: any) => Number(l.version) === versionParam);
     if (matchedLog && matchedLog.new_pdf_path) {
-      const diskPath = path.resolve("public", String(matchedLog.new_pdf_path).replace(/^\/+/, ""));
-      if (existsSync(diskPath)) {
-        const buffer = await readFile(diskPath);
+      const storedPath = String(matchedLog.new_pdf_path);
+      if (await existsKey(storedPath)) {
+        const buffer = await readStoredFile(storedPath);
+        const filename = storedPath.split("/").pop() || "certificate.pdf";
         res.setHeader("Content-Type", "application/pdf");
-        res.setHeader("Content-Disposition", `attachment; filename="${path.basename(String(matchedLog.new_pdf_path))}"`);
+        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
         res.send(buffer);
         return;
       }
@@ -286,28 +298,34 @@ export const documentAccessController = asyncHandler(async (req, res) => {
     throw new AppError(400, "Invalid document filename.");
   }
 
-  // Check both user-101 and 101 directories
-  let fullPath = path.join(documentsDir, `user-${folderUserId}`, filename);
-  if (!existsSync(fullPath)) {
-    const altPath = path.join(documentsDir, folderUserId, filename);
-    if (existsSync(altPath)) {
-      fullPath = altPath;
-    } else {
-      throw new AppError(404, "Document not found.");
+  const candidates = [`documents/user-${folderUserId}/${filename}`, `documents/${folderUserId}/${filename}`];
+  let storedKey = "";
+  for (const candidate of candidates) {
+    if (await existsKey(candidate)) {
+      storedKey = candidate;
+      break;
     }
   }
+  if (!storedKey) {
+    throw new AppError(404, "Document not found.");
+  }
 
-  // Path traversal security check
-  const resolved = path.resolve(fullPath);
-  if (!resolved.startsWith(documentsDir)) {
+  const redirectUrl = await redirectUrlForStoredFile(storedKey);
+  if (redirectUrl) {
+    res.redirect(302, redirectUrl);
+    return;
+  }
+
+  const resolved = resolveStoredFile(storedKey);
+  const comparison = path.relative(documentsDir, resolved);
+  if (comparison.startsWith("..") || path.isAbsolute(comparison)) {
     throw new AppError(403, "Access denied.");
   }
 
-  const buffer = await readFile(resolved);
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Cache-Control", "private, max-age=3600");
   res.setHeader("Content-Disposition", `inline; filename="${filename}"`);
-  res.send(buffer);
+  res.sendFile(resolved);
 });
 
 export const verifyCertificateController = asyncHandler(async (req, res) => {
@@ -352,6 +370,19 @@ export const certificateQrController = asyncHandler(async (req, res) => {
   res.setHeader("Content-Type", "image/png");
   res.setHeader("Cache-Control", "public, max-age=86400");
   res.send(buffer);
+});
+
+export const authorizedSignatureController = asyncHandler(async (_req, res) => {
+  const sigPath = resolveSignatureImagePath();
+  if (!sigPath) {
+    logger.warn("Authorized signature requested, but sign.png was not found on disk.");
+    res.status(404).json({ success: false, message: "Authorized signature image not found." });
+    return;
+  }
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  res.sendFile(sigPath);
 });
 
 export const adminDashboardController = asyncHandler(async (_req, res) => {
