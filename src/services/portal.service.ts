@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import PDFDocument from "pdfkit";
 import QRCode from "qrcode";
@@ -7,7 +8,7 @@ import * as assessments from "../models/assessment.model.js";
 import * as catalog from "../models/catalog.model.js";
 import * as learning from "../models/learning.model.js";
 import * as records from "../models/records.model.js";
-import { existsKey, putBytes, readBytes } from "./objectStore.js";
+import { existsKey, legacyToStructuredS3Key, logicalKey, putBytes, readBytes, resolveExistingKey } from "./objectStore.js";
 import { courseToCertificateSlug, resolveLogoImagePath, resolveSignatureImagePath } from "./storage.js";
 import { AppError } from "../utils/AppError.js";
 import { isUniqueViolation } from "../utils/pgError.js";
@@ -789,6 +790,90 @@ export async function certificatePdf(certificate: {
   });
 }
 
+export async function assertCanAccessMedia(userId: string, role: string, rawPath: string): Promise<string> {
+  const key = logicalKey(rawPath);
+  const structured = legacyToStructuredS3Key(key);
+
+  // Passports and certificates are strictly served via their dedicated audit/owner endpoints
+  if (
+    structured.startsWith("users/passports/") ||
+    structured.startsWith("certificates/")
+  ) {
+    throw new AppError(403, "Access denied.");
+  }
+
+  if (role === "ADMIN") {
+    return key;
+  }
+
+  if (structured.startsWith("users/profile-photos/")) {
+    const rest = structured.slice("users/profile-photos/".length);
+    const ownerId = rest.split("/")[0];
+    if (!ownerId || ownerId !== String(userId)) {
+      throw new AppError(403, "You can only access your own profile photo.");
+    }
+    return key;
+  }
+
+  const candidates = Array.from(
+    new Set([
+      key,
+      `/${key}`,
+      structured,
+      `/${structured}`,
+      ...(key.startsWith("legacy-uploads/") ? [key.slice("legacy-uploads/".length)] : []),
+    ]),
+  );
+
+  if (structured.startsWith("courses/thumbnails/")) {
+    const thumbResult = await pool.query(
+      `SELECT 1 FROM courses c
+       WHERE c.thumbnail = ANY($1::text[])
+         AND (
+           c.status = 'published'
+           OR EXISTS (SELECT 1 FROM enrollments e WHERE e.course_id = c.id AND e.user_id = $2)
+         )
+       LIMIT 1`,
+      [candidates, userId],
+    );
+    if (thumbResult.rowCount) {
+      return key;
+    }
+    // Backward compatibility: legacy profile photos stored as bare filenames in uploads/
+    const legacyPhotoResult = await pool.query(
+      `SELECT 1 FROM users WHERE id = $1 AND profile_photo = ANY($2::text[]) LIMIT 1`,
+      [userId, candidates],
+    );
+    if (legacyPhotoResult.rowCount) {
+      return key;
+    }
+    throw new AppError(403, "Access denied.");
+  }
+
+  if (structured.startsWith("courses/videos/") || structured.startsWith("courses/documents/")) {
+    const lessonResult = await pool.query(
+      `SELECT 1
+       FROM lessons l
+       JOIN course_modules m ON m.id = l.module_id
+       JOIN enrollments e ON e.course_id = m.course_id
+       WHERE e.user_id = $1
+         AND l.media_file = ANY($2::text[])
+       LIMIT 1`,
+      [userId, candidates],
+    );
+    if (!lessonResult.rowCount) {
+      throw new AppError(403, "You must be enrolled in this course to access this learning material.");
+    }
+    return key;
+  }
+
+  if (structured.startsWith("website/")) {
+    return key;
+  }
+
+  throw new AppError(403, "Access denied.");
+}
+
 export async function ensureCertificatePdfSaved(certificateId: string): Promise<{
   buffer: Buffer;
   filename: string;
@@ -805,23 +890,46 @@ export async function ensureCertificatePdfSaved(certificateId: string): Promise<
 
   const slug = courseToCertificateSlug(certificate.course_title);
   const version = Number(certificate.version) || 1;
-  const filename = version > 1 ? `certificate-${slug}-v${version}.pdf` : `certificate-${slug}.pdf`;
-  const diskPath = `documents/${userFolder}/${filename}`;
-  const relativePath = `/${diskPath}`;
+  const defaultFilename = version > 1 ? `certificate-${slug}-v${version}.pdf` : `certificate-${slug}.pdf`;
+  const defaultKey = `certificates/${userFolder}/${defaultFilename}`;
 
-  let buffer: Buffer;
-  if (await existsKey(diskPath)) {
-    buffer = await readBytes(diskPath);
-  } else {
-    buffer = await certificatePdf(certificate);
-    await putBytes(diskPath, buffer, "application/pdf");
+  // Preserve existing stored pdf_path (including legacy /documents/... paths) if already stored
+  const existingPath = certificate.pdf_path ? String(certificate.pdf_path).trim() : "";
+  if (existingPath) {
+    const resolvedExisting = await resolveExistingKey(existingPath);
+    if (resolvedExisting) {
+      const buffer = await readBytes(resolvedExisting);
+      return {
+        buffer,
+        filename: resolvedExisting.split("/").pop() || defaultFilename,
+        relativePath: existingPath,
+        diskPath: resolvedExisting,
+      };
+    }
   }
 
-  if (certificate.pdf_path !== relativePath) {
-    await records.updateCertificatePdfPath(certificate.id, relativePath);
+  const existingDefault = await resolveExistingKey(defaultKey);
+  if (existingDefault) {
+    const buffer = await readBytes(existingDefault);
+    if (certificate.pdf_path !== existingDefault) {
+      await records.updateCertificatePdfPath(certificate.id, existingDefault);
+    }
+    return {
+      buffer,
+      filename: defaultFilename,
+      relativePath: existingDefault,
+      diskPath: existingDefault,
+    };
   }
 
-  return { buffer, filename, relativePath, diskPath };
+  const buffer = await certificatePdf(certificate);
+  await putBytes(defaultKey, buffer, "application/pdf");
+
+  if (certificate.pdf_path !== defaultKey) {
+    await records.updateCertificatePdfPath(certificate.id, defaultKey);
+  }
+
+  return { buffer, filename: defaultFilename, relativePath: defaultKey, diskPath: defaultKey };
 }
 
 export async function regenerateCertificate(input: {
@@ -855,23 +963,24 @@ export async function regenerateCertificate(input: {
   // 1. Ensure previous PDF is safely preserved inside this user's folder
   const prevVersion = Number(current.version) || 1;
   const prevFilename = prevVersion > 1 ? `certificate-${slug}-v${prevVersion}.pdf` : `certificate-${slug}.pdf`;
-  const prevDiskPath = `documents/${userFolder}/${prevFilename}`;
-  const prevPdfRelativePath = `/${prevDiskPath}`;
+  const prevStoredPath = current.pdf_path
+    ? String(current.pdf_path).trim()
+    : `certificates/${userFolder}/${prevFilename}`;
 
-  if (!(await existsKey(prevDiskPath))) {
+  if (!(await existsKey(prevStoredPath))) {
     const prevPdfBuffer = await certificatePdf({
       certificate_code: current.certificate_code,
       therapist_name: previousName,
       course_title: current.course_title,
       issued_at: previousIssuedAt,
     });
-    await putBytes(prevDiskPath, prevPdfBuffer, "application/pdf");
+    await putBytes(prevStoredPath, prevPdfBuffer, "application/pdf");
   }
 
-  // 2. Generate and save new PDF inside this user's folder
-  const newFilename = `certificate-${slug}-v${newVersion}.pdf`;
-  const newDiskPath = `documents/${userFolder}/${newFilename}`;
-  const newPdfRelativePath = `/${newDiskPath}`;
+  // 2. Generate and save new PDF with unique object key inside certificates/user-{id}/
+  const uniqueSuffix = randomBytes(4).toString("hex");
+  const newFilename = `certificate-${slug}-v${newVersion}-${uniqueSuffix}.pdf`;
+  const newStorageKey = `certificates/${userFolder}/${newFilename}`;
 
   const newPdfBuffer = await certificatePdf({
     certificate_code: current.certificate_code,
@@ -879,7 +988,7 @@ export async function regenerateCertificate(input: {
     course_title: current.course_title,
     issued_at: newIssuedAt,
   });
-  await putBytes(newDiskPath, newPdfBuffer, "application/pdf");
+  await putBytes(newStorageKey, newPdfBuffer, "application/pdf");
 
   // 3. Write audit log
   await records.insertCertificateAuditLog({
@@ -894,8 +1003,8 @@ export async function regenerateCertificate(input: {
     adminId: input.adminId,
     adminName: input.adminName,
     adminEmail: input.adminEmail,
-    previousPdfPath: prevPdfRelativePath,
-    newPdfPath: newPdfRelativePath,
+    previousPdfPath: prevStoredPath,
+    newPdfPath: newStorageKey,
   });
 
   // 4. Update certificate record
@@ -904,7 +1013,7 @@ export async function regenerateCertificate(input: {
     recipientName: newName,
     issuedAt: newIssuedAt,
     version: newVersion,
-    pdfPath: newPdfRelativePath,
+    pdfPath: newStorageKey,
   });
 
   return {
@@ -912,7 +1021,7 @@ export async function regenerateCertificate(input: {
       ...current,
       ...updated,
       therapist_name: newName,
-      pdf_path: newPdfRelativePath,
+      pdf_path: newStorageKey,
     },
     audit: {
       version: newVersion,
