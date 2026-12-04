@@ -19,6 +19,7 @@ npm-debug.log*
 # Uploaded files
 uploads/
 storage/private/
+storage/tmp-uploads/
 public/uploads/*
 !public/uploads/.gitkeep
 

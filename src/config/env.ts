@@ -1,8 +1,10 @@
 import "dotenv/config";
 
 export type OtpProvider = "console" | "email" | "sms" | "both";
+export type StorageProvider = "local" | "s3";
 
 const OTP_PROVIDERS: readonly OtpProvider[] = ["console", "email", "sms", "both"];
+const STORAGE_PROVIDERS: readonly StorageProvider[] = ["local", "s3"];
 
 export interface AppEnv {
   nodeEnv: string;
@@ -29,6 +31,12 @@ export interface AppEnv {
     accountSid: string;
     authToken: string;
     fromNumber: string;
+  };
+  storage: {
+    provider: StorageProvider;
+    awsRegion: string;
+    s3Bucket: string;
+    urlExpiresSeconds: number;
   };
   passportMaxBytes: number;
   enforceProfileCompletionForExistingUsers: boolean;
@@ -69,6 +77,14 @@ function readProvider(): OtpProvider {
   return raw as OtpProvider;
 }
 
+function readStorageProvider(): StorageProvider {
+  const raw = (process.env.STORAGE_PROVIDER ?? "local").trim().toLowerCase();
+  if (!STORAGE_PROVIDERS.includes(raw as StorageProvider)) {
+    throw new Error("STORAGE_PROVIDER must be one of: local, s3");
+  }
+  return raw as StorageProvider;
+}
+
 export function loadEnv(): AppEnv {
   const nodeEnv = process.env.NODE_ENV ?? "development";
   const jwtSecret = process.env.JWT_SECRET ?? "";
@@ -102,6 +118,12 @@ export function loadEnv(): AppEnv {
       accountSid: process.env.TWILIO_ACCOUNT_SID ?? "",
       authToken: process.env.TWILIO_AUTH_TOKEN ?? "",
       fromNumber: process.env.TWILIO_FROM_NUMBER ?? "",
+    },
+    storage: {
+      provider: readStorageProvider(),
+      awsRegion: (process.env.AWS_REGION ?? "ap-south-1").trim() || "ap-south-1",
+      s3Bucket: (process.env.AWS_S3_BUCKET ?? "").trim(),
+      urlExpiresSeconds: readNumber("S3_URL_EXPIRES_SECONDS", 300, 86400),
     },
     passportMaxBytes: Number(process.env.PASSPORT_MAX_BYTES) || 5 * 1024 * 1024,
     enforceProfileCompletionForExistingUsers: process.env.ENFORCE_PROFILE_COMPLETION_ALL_USERS === "true",
@@ -141,5 +163,9 @@ export function assertEnv(): void {
   }
   if (config.isProduction && needsSms && (!config.twilio.accountSid || !config.twilio.authToken || !config.twilio.fromNumber)) {
     throw new Error("TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER are required when OTP_PROVIDER sends SMS");
+  }
+
+  if (config.storage.provider === "s3" && !config.storage.s3Bucket) {
+    throw new Error("AWS_S3_BUCKET must be set when STORAGE_PROVIDER=s3");
   }
 }

@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import path from "node:path";
 import type { Request, Response } from "express";
 import multer from "multer";
@@ -16,19 +18,21 @@ import {
 } from "../models/user.model.js";
 import { isUniqueViolation } from "../utils/pgError.js";
 import * as portal from "../services/portal.service.js";
-import { existsKey, redirectUrlForStoredFile } from "../services/objectStore.js";
+import { existsKey, redirectUrlForStoredFile, resolveExistingKey } from "../services/objectStore.js";
 import {
+  cleanupTempUpload,
   deletePassportFile,
   deleteStoredFile,
   documentsDir,
   mediaType,
   readPassportFile,
   readStoredFile,
-  resolveStoredFile,
+  resolveExistingStoredFilePath,
   resolveSignatureImagePath,
   savePassportDocument,
   saveProfilePhotoPng,
   saveUpload,
+  tempUploadDir,
 } from "../services/storage.js";
 import { updateProfile } from "../services/auth.service.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
@@ -77,7 +81,7 @@ function uploaded(req: Request) {
 }
 
 export const mediaController = asyncHandler(async (req, res) => {
-  actor(req);
+  const userId = actor(req);
   const rawParam = Array.isArray(req.params.filename)
     ? req.params.filename.join("/")
     : req.params.filename || req.params[0] || (req.url ? req.url.replace(/^\/media\/?/, "") : "");
@@ -85,12 +89,15 @@ export const mediaController = asyncHandler(async (req, res) => {
     throw new AppError(404, "File not found.");
   }
   const mediaPath = rawParam.split("?")[0].split("#")[0];
+  await portal.assertCanAccessMedia(userId, req.authUser?.role ?? "USER", mediaPath);
+
   const redirectUrl = await redirectUrlForStoredFile(mediaPath);
   if (redirectUrl) {
+    res.setHeader("Cache-Control", "private, no-store");
     res.redirect(302, redirectUrl);
     return;
   }
-  const filePath = resolveStoredFile(mediaPath);
+  const filePath = await resolveExistingStoredFilePath(mediaPath);
   res.setHeader("Content-Type", mediaType(mediaPath));
   res.setHeader("Cache-Control", "private, no-store");
   res.sendFile(filePath, (error) => {
@@ -112,21 +119,26 @@ export const profileController = asyncHandler(async (req, res) => {
 
 export const passportUploadController = asyncHandler(async (req, res) => {
   const userId = actor(req);
-  const current = await findUserById(userId);
-  if (!current) throw new AppError(404, "Account not found.");
-  const stored = await savePassportDocument(userId, uploaded(req));
-  const saved = await saveUserPassportDocument(userId, {
-    storagePath: stored.relativePath,
-    originalFilename: stored.originalFilename,
-    mimeType: stored.mimeType,
-    fileSize: stored.size,
-  });
-  if (saved.previousPath && saved.previousPath !== stored.relativePath) {
-    await deletePassportFile(saved.previousPath);
+  const file = uploaded(req);
+  try {
+    const current = await findUserById(userId);
+    if (!current) throw new AppError(404, "Account not found.");
+    const stored = await savePassportDocument(userId, file);
+    const saved = await saveUserPassportDocument(userId, {
+      storagePath: stored.relativePath,
+      originalFilename: stored.originalFilename,
+      mimeType: stored.mimeType,
+      fileSize: stored.size,
+    });
+    if (saved.previousPath && saved.previousPath !== stored.relativePath) {
+      await deletePassportFile(saved.previousPath);
+    }
+    await insertPassportAccessLog(userId, userId, "upload");
+    const user = saved.user ? toPublicUser(saved.user) : toPublicUser((await findUserById(userId))!);
+    res.json({ success: true, message: "Passport document uploaded.", data: { user } });
+  } finally {
+    await cleanupTempUpload(file);
   }
-  await insertPassportAccessLog(userId, userId, "upload");
-  const user = saved.user ? toPublicUser(saved.user) : toPublicUser((await findUserById(userId))!);
-  res.json({ success: true, message: "Passport document uploaded.", data: { user } });
 });
 
 export const passportDownloadController = asyncHandler(async (req, res) => {
@@ -153,16 +165,21 @@ export const passportDownloadController = asyncHandler(async (req, res) => {
 
 export const profilePhotoController = asyncHandler(async (req, res) => {
   const userId = actor(req);
-  const current = await findUserById(userId);
-  if (!current) throw new AppError(404, "Account not found.");
-  const storedPath = await saveProfilePhotoPng(userId, uploaded(req));
-  const updated = await updateUserPhoto(userId, storedPath);
-  if (!updated) throw new AppError(404, "Account not found.");
-  const previous = current.profile_photo?.split("?")[0];
-  if (previous && previous !== storedPath) {
-    await deleteStoredFile(previous);
+  const file = uploaded(req);
+  try {
+    const current = await findUserById(userId);
+    if (!current) throw new AppError(404, "Account not found.");
+    const storedPath = await saveProfilePhotoPng(userId, file);
+    const updated = await updateUserPhoto(userId, storedPath);
+    if (!updated) throw new AppError(404, "Account not found.");
+    const previous = current.profile_photo?.split("?")[0];
+    if (previous && previous !== storedPath) {
+      await deleteStoredFile(previous);
+    }
+    res.json({ success: true, message: "Profile photo updated.", data: { user: toPublicUser(updated) } });
+  } finally {
+    await cleanupTempUpload(file);
   }
-  res.json({ success: true, message: "Profile photo updated.", data: { user: toPublicUser(updated) } });
 });
 
 export const catalogController = asyncHandler(async (req, res) => {
@@ -298,11 +315,16 @@ export const documentAccessController = asyncHandler(async (req, res) => {
     throw new AppError(400, "Invalid document filename.");
   }
 
-  const candidates = [`documents/user-${folderUserId}/${filename}`, `documents/${folderUserId}/${filename}`];
+  const candidates = [
+    `certificates/user-${folderUserId}/${filename}`,
+    `documents/user-${folderUserId}/${filename}`,
+    `documents/${folderUserId}/${filename}`,
+  ];
   let storedKey = "";
   for (const candidate of candidates) {
-    if (await existsKey(candidate)) {
-      storedKey = candidate;
+    const resolvedCandidate = await resolveExistingKey(candidate);
+    if (resolvedCandidate) {
+      storedKey = resolvedCandidate;
       break;
     }
   }
@@ -310,13 +332,17 @@ export const documentAccessController = asyncHandler(async (req, res) => {
     throw new AppError(404, "Document not found.");
   }
 
-  const redirectUrl = await redirectUrlForStoredFile(storedKey);
+  const redirectUrl = await redirectUrlForStoredFile(storedKey, {
+    inlineName: filename,
+    contentType: "application/pdf",
+  });
   if (redirectUrl) {
+    res.setHeader("Cache-Control", "private, no-store");
     res.redirect(302, redirectUrl);
     return;
   }
 
-  const resolved = resolveStoredFile(storedKey);
+  const resolved = await resolveExistingStoredFilePath(storedKey);
   const comparison = path.relative(documentsDir, resolved);
   if (comparison.startsWith("..") || path.isAbsolute(comparison)) {
     throw new AppError(403, "Access denied.");
@@ -490,13 +516,20 @@ export const updateCourseController = asyncHandler(async (req, res) => {
 
 export const courseThumbnailController = asyncHandler(async (req, res) => {
   const id = requireId(req.params.courseId);
-  const course = await catalog.findCourse(id);
-  if (!course) throw new AppError(404, "Course not found.");
-  const filename = await saveUpload("image", uploaded(req));
-  await catalog.setCourseThumbnail(id, filename);
-  await deleteStoredFile(course.thumbnail);
-  const updated = await catalog.findCourse(id);
-  res.json({ success: true, message: "Thumbnail updated.", data: { course: courseJson(updated) } });
+  const file = uploaded(req);
+  try {
+    const course = await catalog.findCourse(id);
+    if (!course) throw new AppError(404, "Course not found.");
+    const filename = await saveUpload("image", file);
+    await catalog.setCourseThumbnail(id, filename);
+    if (course.thumbnail && course.thumbnail !== filename) {
+      await deleteStoredFile(course.thumbnail);
+    }
+    const updated = await catalog.findCourse(id);
+    res.json({ success: true, message: "Thumbnail updated.", data: { course: courseJson(updated) } });
+  } finally {
+    await cleanupTempUpload(file);
+  }
 });
 
 export const deleteCourseController = asyncHandler(async (req, res) => {
@@ -518,8 +551,14 @@ export const deleteCourseController = asyncHandler(async (req, res) => {
     res.json({ success: true, message: "The course has enrollments, so it was archived instead of deleted." });
     return;
   }
+  const structure = await catalog.listModules(id);
   await catalog.deleteCourse(id);
   await deleteStoredFile(course.thumbnail);
+  for (const lesson of structure.lessons as Array<{ media_file?: string | null }>) {
+    if (lesson.media_file) {
+      await deleteStoredFile(lesson.media_file);
+    }
+  }
   res.json({ success: true, message: "Course deleted." });
 });
 
@@ -539,8 +578,18 @@ export const updateModuleController = asyncHandler(async (req, res) => {
 });
 
 export const deleteModuleController = asyncHandler(async (req, res) => {
-  const removed = await catalog.deleteModule(requireId(req.params.moduleId));
+  const moduleId = requireId(req.params.moduleId);
+  const courseId = await catalog.findModuleCourse(moduleId);
+  const lessonFiles = courseId
+    ? ((await catalog.listModules(courseId)).lessons as Array<{ module_id: string; media_file?: string | null }>)
+        .filter((l) => l.module_id === moduleId && l.media_file)
+        .map((l) => String(l.media_file))
+    : [];
+  const removed = await catalog.deleteModule(moduleId);
   if (!removed) throw new AppError(404, "Module not found.");
+  for (const mediaPath of lessonFiles) {
+    await deleteStoredFile(mediaPath);
+  }
   await catalog.recalculateCourseProgress(removed.course_id);
   res.json({ success: true, message: "Module deleted." });
 });
@@ -551,43 +600,54 @@ export const reorderModulesController = asyncHandler(async (req, res) => {
 });
 
 export const createLessonController = asyncHandler(async (req, res) => {
-  const moduleId = requireId(req.params.moduleId);
-  const courseId = await catalog.findModuleCourse(moduleId);
-  if (!courseId) throw new AppError(404, "Module not found.");
-  const input = parseLessonInput(req.body);
-  let mediaFile: string | null = null;
   const file = (req as Request & { file?: Express.Multer.File }).file;
-  if (input.kind === "video" || input.kind === "pdf") {
-    if (!file) throw new AppError(400, "Upload the lesson file.");
-    mediaFile = await saveUpload(input.kind, file);
+  try {
+    const moduleId = requireId(req.params.moduleId);
+    const courseId = await catalog.findModuleCourse(moduleId);
+    if (!courseId) throw new AppError(404, "Module not found.");
+    const input = parseLessonInput(req.body);
+    let mediaFile: string | null = null;
+    if (input.kind === "video" || input.kind === "pdf") {
+      if (!file) throw new AppError(400, "Upload the lesson file.");
+      mediaFile = await saveUpload(input.kind, file);
+    }
+    const id = await catalog.insertLesson({
+      moduleId,
+      ...input,
+      mediaFile,
+      sortOrder: await catalog.nextLessonOrder(moduleId),
+    });
+    await catalog.recalculateCourseProgress(courseId);
+    res.status(201).json({ success: true, message: "Lesson added.", data: { id } });
+  } finally {
+    await cleanupTempUpload(file);
   }
-  const id = await catalog.insertLesson({
-    moduleId,
-    ...input,
-    mediaFile,
-    sortOrder: await catalog.nextLessonOrder(moduleId),
-  });
-  await catalog.recalculateCourseProgress(courseId);
-  res.status(201).json({ success: true, message: "Lesson added.", data: { id } });
 });
 
 export const updateLessonController = asyncHandler(async (req, res) => {
-  const id = requireId(req.params.lessonId);
-  const existing = await catalog.findLesson(id);
-  if (!existing) throw new AppError(404, "Lesson not found.");
-  const input = parseLessonInput(req.body);
-  let mediaFile = input.kind === "text" ? null : (existing.media_file as string | null);
   const file = (req as Request & { file?: Express.Multer.File }).file;
-  if (file && (input.kind === "video" || input.kind === "pdf")) {
-    mediaFile = await saveUpload(input.kind, file);
-    if (existing.media_file && existing.media_file !== mediaFile) await deleteStoredFile(existing.media_file);
+  try {
+    const id = requireId(req.params.lessonId);
+    const existing = await catalog.findLesson(id);
+    if (!existing) throw new AppError(404, "Lesson not found.");
+    const input = parseLessonInput(req.body);
+    let mediaFile = input.kind === "text" ? null : (existing.media_file as string | null);
+    if (file && (input.kind === "video" || input.kind === "pdf")) {
+      mediaFile = await saveUpload(input.kind, file);
+      if (existing.media_file && existing.media_file !== mediaFile) await deleteStoredFile(existing.media_file);
+    }
+    if ((input.kind === "video" || input.kind === "pdf") && !mediaFile) {
+      throw new AppError(400, "Upload the lesson file.");
+    }
+    await catalog.updateLesson(id, { ...input, mediaFile });
+    if (input.kind === "text" && existing.media_file) {
+      await deleteStoredFile(existing.media_file);
+    }
+    await catalog.recalculateCourseProgress(existing.course_id);
+    res.json({ success: true, message: "Lesson updated." });
+  } finally {
+    await cleanupTempUpload(file);
   }
-  if ((input.kind === "video" || input.kind === "pdf") && !mediaFile) {
-    throw new AppError(400, "Upload the lesson file.");
-  }
-  await catalog.updateLesson(id, { ...input, mediaFile });
-  await catalog.recalculateCourseProgress(existing.course_id);
-  res.json({ success: true, message: "Lesson updated." });
 });
 
 export const deleteLessonController = asyncHandler(async (req, res) => {
@@ -824,9 +884,19 @@ export const reportExportController = asyncHandler(async (req, res) => {
   res.send(lines.join("\n"));
 });
 
+mkdirSync(tempUploadDir, { recursive: true });
+
 export const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 80 * 1024 * 1024 },
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      mkdirSync(tempUploadDir, { recursive: true });
+      cb(null, tempUploadDir);
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `upload-${randomBytes(16).toString("hex")}`);
+    },
+  }),
+  limits: { fileSize: Number(process.env.MAX_VIDEO_SIZE_BYTES) || 80 * 1024 * 1024 },
 });
 
 export function uploadError(error: unknown, _req: Request, res: Response, next: (error: unknown) => void) {
