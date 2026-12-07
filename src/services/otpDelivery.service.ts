@@ -1,8 +1,14 @@
 import nodemailer from "nodemailer";
 import { env, type OtpProvider } from "../config/env.js";
+import {
+  OTP_EMAIL_LOGO_CID,
+  buildOtpEmailHtml,
+  buildOtpEmailText,
+} from "../templates/otpEmail.template.js";
 import { AppError } from "../utils/AppError.js";
 import { logger } from "../utils/logger.js";
 import { maskEmail, maskPhone } from "../utils/mask.js";
+import { resolveLogoImagePath } from "./storage.js";
 
 export interface OtpRecipient {
   name: string;
@@ -38,11 +44,35 @@ async function sendEmail(recipient: OtpRecipient, code: string): Promise<void> {
     auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined,
   });
 
+  const logoPath = resolveLogoImagePath();
+  if (!logoPath) {
+    logger.warn("Official logo.png was not found in public directory; sending OTP email with text brand header.");
+  }
+
+  const text = buildOtpEmailText(recipient.name, code, otpExpiresMinutes);
+  const html = buildOtpEmailHtml({
+    recipientName: recipient.name,
+    code,
+    expiresMinutes: otpExpiresMinutes,
+    hasInlineLogo: Boolean(logoPath),
+  });
+
   await transport.sendMail({
     from: smtp.from,
     to: recipient.email,
     subject: "Your IRISH Wellness verification code",
-    text: `Hello ${recipient.name},\n\n${messageBody(code, otpExpiresMinutes)}\n`,
+    text,
+    html,
+    attachments: logoPath
+      ? [
+          {
+            filename: "irish-wellness-logo.png",
+            path: logoPath,
+            cid: OTP_EMAIL_LOGO_CID,
+            contentDisposition: "inline",
+          },
+        ]
+      : undefined,
   });
 }
 
